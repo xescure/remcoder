@@ -7,6 +7,7 @@ use remcoder::archive::{MAGIC, PackOptions, Packed, WRITTEN_BY, pack, unpack};
 use remcoder::codec::Level;
 use remcoder::codec::column::BODIES;
 use remcoder::container::column::HEADER;
+use sha2::{Digest, Sha256};
 
 mod made_up;
 
@@ -621,6 +622,40 @@ fn foreign_magic_other_versions_and_unknown_sections_exit_3() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(fs::read(path("ignorable.dem")).unwrap(), replay);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn golden_archives_restore_to_the_sha256_recorded_beside_them() {
+    let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let Ok(entries) = fs::read_dir(&golden) else {
+        return;
+    };
+    let mut names: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+    names.sort();
+    let with = |extension: &str| -> Vec<PathBuf> {
+        names
+            .iter()
+            .filter(|path| path.extension().is_some_and(|e| e == extension))
+            .map(|path| path.with_extension(""))
+            .collect()
+    };
+    let archives = with("remc");
+    assert_eq!(
+        archives,
+        with("sha256"),
+        "every golden archive needs its sha256 and back"
+    );
+    for stem in archives {
+        let archive = fs::read(stem.with_extension("remc")).unwrap();
+        let recorded = fs::read_to_string(stem.with_extension("sha256")).unwrap();
+        let restored = unpack(&archive).unwrap_or_else(|e| panic!("{}: {e}", stem.display()));
+        assert_eq!(
+            recorded.split_whitespace().next(),
+            Some(remcoder::archive::hex(&Sha256::digest(&restored)).as_str()),
+            "{}",
+            stem.display()
+        );
+    }
 }
 
 fn listing(dir: &std::path::Path) -> Vec<String> {

@@ -32,6 +32,15 @@
       };
       referenceTarget = "x86_64-linux";
 
+      goldenArchives = nixpkgs.lib.fileset.maybeMissing ./tests/golden;
+      smokeFiles = nixpkgs.lib.fileset.toSource {
+        root = ./tests;
+        fileset = nixpkgs.lib.fileset.unions [
+          ./tests/smoke.sh
+          goldenArchives
+        ];
+      };
+
       perPkgs =
         pkgs:
         let
@@ -44,6 +53,7 @@
               fileset = pkgs.lib.fileset.unions [
                 (craneLib.fileset.commonCargoSources ./.)
                 ./vendor/pbdems2
+                goldenArchives
               ];
             };
             strictDeps = true;
@@ -103,7 +113,7 @@
           smokeTest =
             program:
             pkgs.runCommand "remcoder-smoke" { } ''
-              RAYON_NUM_THREADS=$NIX_BUILD_CORES sh ${./tests/smoke.sh} ${madeUpReplay} ${program} >$out
+              RAYON_NUM_THREADS=$NIX_BUILD_CORES sh ${smokeFiles}/smoke.sh ${madeUpReplay} ${program} >$out
             '';
 
           checks = {
@@ -163,7 +173,10 @@
             ${releasesBuiltOn.stdenv.hostPlatform.system} =
               {
                 smoke = releasesBuiltOn.runCommand "remcoder-smoke" { } ''
-                  install -D -m 444 ${./tests/smoke.sh} $out/smoke.sh
+                  install -D -m 444 ${smokeFiles}/smoke.sh $out/smoke.sh
+                  if [ -d ${smokeFiles}/golden ]; then
+                    install -D -m 444 -t $out/golden ${smokeFiles}/golden/*
+                  fi
                   install -D -m 444 ${reference.madeUpReplay} $out/made-up-replay.dem
                   install -D -m 444 ${
                     reference.smokeTest "${releases.${referenceTarget}}/remcoder-${referenceTarget}"

@@ -28,6 +28,7 @@ if [ "${1-}" = --expect ]; then
 fi
 [ $# -ge 2 ] || usage
 replay=$(absolute "$1")
+golden=$(dirname "$(absolute "$0")")/golden
 shift
 for word do
   shift
@@ -91,6 +92,21 @@ cmp light.remc removal/replay.dem.remc
 [ ! -e removal/replay.dem.remc ]
 cmp replay.dem removal/replay.dem
 echo "smoke: removing the input after a proven pack and unpack restores exactly" >&2
+
+restored_golden=0
+for archive in "$golden"/*.remc; do
+  [ -e "$archive" ] || continue
+  name=$(basename "$archive" .remc)
+  cp "$archive" "golden-$name.remc"
+  "$@" unpack -o "golden-$name.dem" "golden-$name.remc" </dev/null >/dev/null
+  recorded=$(cut -d' ' -f1 "$golden/$name.sha256")
+  if [ "$(sha256 "golden-$name.dem")" != "$recorded" ]; then
+    echo "smoke: golden archive $name does not restore to $recorded" >&2
+    exit 1
+  fi
+  restored_golden=$((restored_golden + 1))
+done
+echo "smoke: $restored_golden golden archives restore to their recorded SHA-256" >&2
 
 for profile in light balanced max; do
   printf '%s  %s\n' "$(sha256 "$profile.remc")" "$profile.remc"

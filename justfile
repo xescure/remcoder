@@ -49,6 +49,18 @@ fmt:
 real-replays dir:
     REMCODER_REPLAYS={{dir}} cargo test --release real_replays -- --nocapture
 
+[doc('Write tests/golden/NAME.remc from the made-up replay with PROFILE, and beside it NAME.sha256 of the replay it restores to.')]
+golden name profile="balanced":
+    #!/usr/bin/env bash
+    set -euo pipefail -o noclobber
+    cargo build --release --bin remcoder --example made_up_replay
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    target/release/examples/made_up_replay "$tmp/{{name}}.dem"
+    mkdir -p tests/golden
+    target/release/remcoder pack --profile "{{profile}}" -o "tests/golden/{{name}}.remc" "$tmp/{{name}}.dem"
+    (cd "$tmp" && sha256sum "{{name}}.dem") >"tests/golden/{{name}}.sha256"
+
 [doc('Pack, restore and compare COUNT recent public replays from Valve with the static x86-64 release binary, as a release does.')]
 recent-replays count="3":
     #!/usr/bin/env bash
