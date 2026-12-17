@@ -1,0 +1,21 @@
+# Vendored from https://github.com/pnxenopoulos/pbdems2 at c00961d9fe71a52292b1c413496f000024c79b70 (0.4.4, MIT).
+# Local changes: this manifest trimmed to the library; src/probe.rs with probe hooks in
+# src/entity/entities.rs and src/entity/field_path.rs (instance baselines decode as entity -1);
+# bit_count, flag_count and dequantize on QuantizedFloat.
+[package]
+name = "pbdems2"
+version = "0.4.4"
+edition = "2024"
+license = "MIT"
+
+[features]
+default = []
+mmap = ["dep:memmap2"]
+serde = ["dep:serde"]
+
+[dependencies]
+rustc-hash = "2.1.1"
+snap = "1.1.1"
+thiserror = "2.0.17"
+memmap2 = { version = "0.9.11", optional = true }
+serde = { version = "1.0.228", features = ["derive", "rc"], optional = true }
