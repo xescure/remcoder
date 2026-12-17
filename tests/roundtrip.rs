@@ -480,7 +480,7 @@ fn files_with_no_command_are_packed_or_restored_beside_themselves() {
     let ran = run(&[&path("match.dem.remc"), &path("other.dem")]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(
-        ran.stdout.contains("2 files: 2 done, 0 failed"),
+        ran.stdout.contains("2 files: 2 done, 0 skipped, 0 failed"),
         "{}",
         ran.stdout
     );
@@ -600,11 +600,11 @@ fn command_line_works_through_many_files_and_reports_each() {
         "raw",
     ]);
     assert_eq!(ran.code, FAILED, "{}", ran.stderr);
-    assert!(ran.stderr.contains("is a directory; pass the files in it"));
+    assert!(ran.stderr.contains("no *.dem in"), "{}", ran.stderr);
     assert!(ran.stderr.contains("refusing to overwrite"));
     let archive = fs::read(path("out/a.dem.remc")).unwrap();
     let summary = format!(
-        "4 files: 1 done, 3 failed; read {} bytes, wrote {} bytes",
+        "3 files: 1 done, 0 skipped, 2 failed; read {} bytes, wrote {} bytes",
         replay.len(),
         archive.len()
     );
@@ -640,7 +640,7 @@ fn command_line_works_through_many_files_and_reports_each() {
         (&true.into(), &false.into())
     );
     assert_eq!(lines[1]["exit_code"], FAILED);
-    assert!(ran.stderr.contains("2 files: 1 done, 1 failed"));
+    assert!(ran.stderr.contains("2 files: 1 done, 0 skipped, 1 failed"));
 
     let mut bad = fs::read(path("out/a.dem.remc")).unwrap();
     let middle = bad.len() / 2;
@@ -659,7 +659,7 @@ fn command_line_works_through_many_files_and_reports_each() {
     assert_eq!(fs::read(path("restored/a.dem")).unwrap(), replay);
     let ran = run(&["verify", &path("out/a.dem.remc"), &path("out/b.dem.remc")]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(ran.stdout.contains("2 files: 2 done, 0 failed"));
+    assert!(ran.stdout.contains("2 files: 2 done, 0 skipped, 0 failed"));
     assert_eq!(
         run(&["verify", &path("out/a.dem.remc"), &path("bad.remc")]).code,
         DAMAGED_OR_NOT_AN_ARCHIVE
@@ -679,6 +679,141 @@ fn command_line_works_through_many_files_and_reports_each() {
     assert_eq!(ran.code, USAGE_ERROR, "{}", ran.stderr);
     assert!(!dir.join("x.remc").exists());
 
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
+    stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_folder_stands_for_the_replays_or_archives_directly_in_it() {
+    let (replay, _) = made_up_replay();
+    let shorter = &replay[..replay.len() / 2];
+    let (dir, path) = scratch("cli-folders");
+    fs::create_dir_all(path("replays/deeper")).unwrap();
+    fs::write(path("replays/b.dem"), &replay).unwrap();
+    fs::write(path("replays/a.dem"), shorter).unwrap();
+    fs::write(path("replays/c.dem.partial"), &replay).unwrap();
+    fs::write(path("replays/notes.txt"), b"notes").unwrap();
+    fs::write(path("replays/deeper/d.dem"), &replay).unwrap();
+    let packed = [
+        "a.dem",
+        "a.dem.remc",
+        "b.dem",
+        "b.dem.remc",
+        "c.dem.partial",
+        "deeper",
+        "notes.txt",
+    ];
+
+    let ran = run(&["pack", &path("replays"), "--level", "raw"]);
+    assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{}", ran.stdout);
+    let headers: Vec<&str> = ran
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("== "))
+        .collect();
+    let in_name_order = [
+        format!("== {}", path("replays/a.dem")),
+        format!("== {}", path("replays/b.dem")),
+    ];
+    assert_eq!(headers, in_name_order);
+    let last = ran.stdout.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("2 files: 2 done, 0 skipped, 0 failed; read "),
+        "{last}"
+    );
+    assert_eq!(listing(&dir.join("replays")), packed);
+    assert_eq!(listing(&dir.join("replays/deeper")), ["d.dem"]);
+    let archive_of_a = fs::read(path("replays/a.dem.remc")).unwrap();
+
+    let again = run(&["pack", &path("replays"), "--level", "raw"]);
+    assert_eq!((again.code, again.stderr.as_str()), (0, ""));
+    let skipped = format!(
+        "skipped {}: {} exists",
+        path("replays/a.dem"),
+        path("replays/a.dem.remc")
+    );
+    assert!(again.stdout.contains(&skipped), "{}", again.stdout);
+    assert!(
+        again
+            .stdout
+            .contains("2 files: 0 done, 2 skipped, 0 failed; read 0 bytes")
+    );
+    let as_json = run(&["pack", &path("replays"), "--json"]);
+    assert_eq!(as_json.code, 0, "{}", as_json.stderr);
+    let lines = json_lines(&as_json.stdout);
+    assert_eq!(lines.len(), 2, "{}", as_json.stdout);
+    for (line, name) in lines.iter().zip(["a.dem", "b.dem"]) {
+        assert_eq!(line["input"], path(&format!("replays/{name}")));
+        assert_eq!(
+            (&line["ok"], &line["skipped"]),
+            (&true.into(), &true.into())
+        );
+        assert_eq!(line["output"], path(&format!("replays/{name}.remc")));
+    }
+    assert!(
+        as_json
+            .stderr
+            .contains("2 files: 0 done, 2 skipped, 0 failed")
+    );
+    assert_eq!(fs::read(path("replays/a.dem.remc")).unwrap(), archive_of_a);
+
+    let named_on_the_command_line = run(&["pack", &path("replays/a.dem")]);
+    assert_eq!(named_on_the_command_line.code, OUTPUT_EXISTS);
+
+    let ran = run(&["unpack", &path("replays"), "--out-dir", &path("restored")]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(listing(&dir.join("restored")), ["a.dem", "b.dem"]);
+    assert_eq!(fs::read(path("restored/a.dem")).unwrap(), shorter);
+    assert_eq!(fs::read(path("restored/b.dem")).unwrap(), replay);
+    let originals_beside = run(&["unpack", &path("replays")]);
+    assert_eq!(originals_beside.code, 0, "{}", originals_beside.stderr);
+    assert!(
+        originals_beside
+            .stdout
+            .contains("2 files: 0 done, 2 skipped, 0 failed")
+    );
+    let ran = run(&["verify", &path("replays")]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stdout.contains("2 files: 2 done, 0 skipped, 0 failed"));
+    let ran = run(&["info", &path("replays"), "--json"]);
+    assert_eq!(json_lines(&ran.stdout).len(), 2, "{}", ran.stdout);
+
+    fs::remove_file(path("replays/b.dem.remc")).unwrap();
+    let bare = run(&[&path("replays")]);
+    assert_eq!(bare.code, 0, "{}", bare.stderr);
+    assert!(
+        bare.stdout.contains("2 files: 1 done, 1 skipped, 0 failed"),
+        "{}",
+        bare.stdout
+    );
+    assert!(bare.stdout.contains("profile   balanced"));
+    assert_eq!(listing(&dir.join("replays")), packed);
+    assert_eq!(run(&["verify", &path("replays/b.dem.remc")]).code, 0);
+    assert_eq!(run(&[&path("replays")]).code, 0);
+
+    for (command, output) in [("pack", "x.remc"), ("unpack", "x.dem")] {
+        let ran = run(&[command, &path("replays"), "-o", &path(output)]);
+        assert_eq!(ran.code, USAGE_ERROR, "{command}");
+        assert!(
+            ran.stderr.contains("use --out-dir with a folder"),
+            "{}",
+            ran.stderr
+        );
+    }
+    let empty = run(&["verify", &path("replays/deeper")]);
+    assert_eq!(empty.code, 0, "{}", empty.stderr);
+    assert!(empty.stderr.contains("no *.remc in"), "{}", empty.stderr);
+
+    assert_eq!(fs::read(path("replays/c.dem.partial")).unwrap(), replay);
+    assert_eq!(fs::read(path("replays/notes.txt")).unwrap(), b"notes");
+    assert_eq!(listing(&dir.join("replays")), packed);
+    assert_eq!(listing(&dir.join("replays/deeper")), ["d.dem"]);
     fs::remove_dir_all(&dir).unwrap();
 }
 

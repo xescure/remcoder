@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const EXTENSION: &str = "remc";
+const REPLAY_EXTENSION: &str = "dem";
 
 const EXPERIMENTAL: &str = "\
 The archive format is experimental: an archive can only be read by the build
@@ -31,10 +32,11 @@ fn examples() -> String {
 Examples:
   remcoder match.dem                         pack match.dem into match.dem.{EXTENSION}
   remcoder match.dem.{EXTENSION}                    restore match.dem from it
+  remcoder replays                           pack each *.dem in replays that has no archive yet
   remcoder pack match.dem                    write match.dem.{EXTENSION}, print the size breakdown
   remcoder pack match.dem --profile light    faster, a larger archive
-  remcoder pack *.dem --out-dir archives     pack many replays, one after another
-  remcoder verify archives/*.{EXTENSION}            restore each in memory and check, write nothing
+  remcoder pack replays --out-dir archives   pack each *.dem in the folder replays
+  remcoder verify archives                   restore each archive in memory and check, write nothing
   remcoder unpack match.dem.{EXTENSION} -o a.dem    restore the replay to a.dem
   remcoder info match.dem.{EXTENSION}               what the archive holds, without restoring it
   remcoder completions fish                  shell completions on standard output
@@ -43,13 +45,19 @@ Examples:
 Files with no command:
   Each file is looked at. An archive is restored, any other file is packed
   with the balanced profile and checked. The output goes next to the input.
+  A folder packs each *.{REPLAY_EXTENSION} in it that has no archive yet; nothing is restored.
   Nothing else can be set this way: use the commands for that.
 
-Several files:
-  pack, unpack, verify and info take one or more files and work through them
-  one after another. Every file is attempted, even after one fails. Each gets
-  its own report; with more than one file a summary line ends the run.
-  A directory is refused: pass the files in it, for example with dir/*.dem.
+Several files and folders:
+  pack, unpack, verify and info take one or more files or folders and work
+  through them one after another. Every file is attempted, even after one
+  fails. Each gets its own report; with more than one file a summary line ends
+  the run.
+  A folder stands for the files directly in it, sorted by name: *.{REPLAY_EXTENSION} for pack,
+  *.{EXTENSION} for unpack, verify and info. Subfolders and other files, such as
+  *.{REPLAY_EXTENSION}.partial, are left alone. A file from a folder whose output exists
+  already is skipped, so a second run only does the new files. A file named
+  on the command line whose output exists is refused with exit code 4.
 
 Exit codes:
   0  done
@@ -70,6 +78,7 @@ Examples:
   remcoder pack match.dem                   write match.dem.{EXTENSION}
   remcoder pack match.dem --profile max     the smallest archive, the slowest
   remcoder pack *.dem --out-dir archives    write archives/<name>.dem.{EXTENSION} for each
+  remcoder pack replays                     pack each *.dem in the folder replays
   remcoder pack match.dem --json --threads 2
 
 {EXPERIMENTAL}
@@ -82,7 +91,7 @@ fn unpack_examples() -> String {
         "\
 Examples:
   remcoder unpack match.dem.{EXTENSION} -o restored.dem
-  remcoder unpack archives/*.{EXTENSION} --out-dir restored
+  remcoder unpack archives --out-dir restored
   remcoder unpack match.dem.{EXTENSION} --json"
     )
 }
@@ -92,7 +101,7 @@ fn verify_examples() -> String {
         "\
 Examples:
   remcoder verify match.dem.{EXTENSION}
-  remcoder verify archives/*.{EXTENSION}
+  remcoder verify archives
   remcoder verify archives/*.{EXTENSION} --json"
     )
 }
@@ -109,7 +118,8 @@ struct Cli {
     #[arg(
         value_name = "FILE",
         help = "Files to restore if they are archives, or else to pack with the balanced profile \
-                and check. Each output goes next to its file"
+                and check. Each output goes next to its file. A folder packs each *.dem in it \
+                that has no archive yet"
     )]
     files: Vec<PathBuf>,
     #[command(subcommand)]
@@ -132,7 +142,7 @@ enum Command {
         #[arg(
             required = true,
             value_name = "FILE",
-            help = "Files to pack, one or more"
+            help = "Files to pack, or folders to pack each *.dem in"
         )]
         files: Vec<PathBuf>,
         #[arg(
@@ -154,8 +164,8 @@ enum Command {
             long,
             conflicts_with = "out_dir",
             help = format!(
-                "Archive to write [default: <FILE>.{EXTENSION}]. Only with a single FILE. \
-                 Never overwritten"
+                "Archive to write [default: <FILE>.{EXTENSION}]. Only with a single FILE, not a \
+                 folder. Never overwritten"
             )
         )]
         output: Option<PathBuf>,
@@ -200,7 +210,7 @@ enum Command {
         #[arg(
             required = true,
             value_name = "ARCHIVE",
-            help = "Archives to restore, one or more"
+            help = format!("Archives to restore, or folders to restore each *.{EXTENSION} in")
         )]
         archives: Vec<PathBuf>,
         #[arg(
@@ -209,7 +219,7 @@ enum Command {
             conflicts_with = "out_dir",
             help = format!(
                 "File to write [default: <ARCHIVE> without \".{EXTENSION}\"]. Only with a \
-                 single ARCHIVE. Never overwritten"
+                 single ARCHIVE, not a folder. Never overwritten"
             )
         )]
         output: Option<PathBuf>,
@@ -243,7 +253,7 @@ enum Command {
         #[arg(
             required = true,
             value_name = "ARCHIVE",
-            help = "Archives to check, one or more"
+            help = format!("Archives to check, or folders to check each *.{EXTENSION} in")
         )]
         archives: Vec<PathBuf>,
         #[arg(
@@ -263,7 +273,7 @@ enum Command {
         #[arg(
             required = true,
             value_name = "ARCHIVE",
-            help = "Archives to describe, one or more"
+            help = format!("Archives to describe, or folders to describe each *.{EXTENSION} in")
         )]
         archives: Vec<PathBuf>,
         #[arg(
@@ -331,14 +341,6 @@ impl From<LevelArg> for Level {
 #[error("{} exists; refusing to overwrite it", .0.display())]
 struct OutputExists(PathBuf);
 
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "{} is a directory; pass the files in it instead, for example {}/*",
-    .0.display(),
-    .0.display()
-)]
-struct IsDirectory(PathBuf);
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Outcome {
     Done,
@@ -375,9 +377,22 @@ struct Done {
     json: Value,
 }
 
+struct Item {
+    path: PathBuf,
+    in_folder: bool,
+}
+
+#[derive(Default)]
+struct Tally {
+    done: u64,
+    skipped: u64,
+    failed: u64,
+    read: u64,
+    written: u64,
+}
+
 struct Batch {
     json: bool,
-    several_files: bool,
 }
 
 fn main() -> ExitCode {
@@ -409,7 +424,7 @@ fn set_threads(threads: Option<usize>) -> Result<()> {
 
 fn run(cli: Cli) -> Result<Outcome> {
     let Some(command) = cli.command else {
-        let outcome = bare(&cli.files);
+        let outcome = bare(cli.files);
         wait_for_enter_if_the_console_window_is_our_own();
         return outcome;
     };
@@ -424,9 +439,7 @@ fn run(cli: Cli) -> Result<Outcome> {
             json,
             threads,
         } => {
-            if output.is_some() && files.len() > 1 {
-                usage_error("--output names one archive; use --out-dir with several files");
-            }
+            refuse_output_with_several_files_or_a_folder(&files, output.as_deref(), "archive");
             set_threads(threads)?;
             let options = PackOptions {
                 level: level.into(),
@@ -434,16 +447,13 @@ fn run(cli: Cli) -> Result<Outcome> {
                 verify: !no_verify,
                 ..PackOptions::default()
             };
-            let batch = Batch {
-                json,
-                several_files: files.len() > 1,
-            };
-            batch.each(&files, |file| {
+            let items = items(files, REPLAY_EXTENSION)?;
+            Batch { json }.each(&items, |item| {
                 let target = match (&output, &out_dir) {
                     (Some(output), _) => output.clone(),
-                    (None, dir) => beside_or_in(file, dir.as_deref(), with_extension)?,
+                    (None, dir) => beside_or_in(&item.path, dir.as_deref(), with_extension)?,
                 };
-                pack_one(file, &target, &options)
+                pack_one(&item.path, &target, &options)
             })
         }
         Command::Unpack {
@@ -453,20 +463,15 @@ fn run(cli: Cli) -> Result<Outcome> {
             json,
             threads,
         } => {
-            if output.is_some() && archives.len() > 1 {
-                usage_error("--output names one file; use --out-dir with several archives");
-            }
+            refuse_output_with_several_files_or_a_folder(&archives, output.as_deref(), "file");
             set_threads(threads)?;
-            let batch = Batch {
-                json,
-                several_files: archives.len() > 1,
-            };
-            batch.each(&archives, |archive| {
+            let items = items(archives, EXTENSION)?;
+            Batch { json }.each(&items, |item| {
                 let target = match (&output, &out_dir) {
                     (Some(output), _) => output.clone(),
-                    (None, dir) => beside_or_in(archive, dir.as_deref(), without_extension)?,
+                    (None, dir) => beside_or_in(&item.path, dir.as_deref(), without_extension)?,
                 };
-                unpack_one(archive, &target)
+                unpack_one(&item.path, &target)
             })
         }
         Command::Verify {
@@ -475,18 +480,12 @@ fn run(cli: Cli) -> Result<Outcome> {
             threads,
         } => {
             set_threads(threads)?;
-            let batch = Batch {
-                json,
-                several_files: archives.len() > 1,
-            };
-            batch.each(&archives, verify_one)
+            let items = items(archives, EXTENSION)?;
+            Batch { json }.each(&items, |item| verify_one(&item.path))
         }
         Command::Info { archives, json } => {
-            let batch = Batch {
-                json,
-                several_files: archives.len() > 1,
-            };
-            batch.each(&archives, info_one)
+            let items = items(archives, EXTENSION)?;
+            Batch { json }.each(&items, |item| info_one(&item.path))
         }
         Command::Completions { shell } => {
             let mut completions = Vec::new();
@@ -535,14 +534,70 @@ fn with_hidden_arguments_removed(cli: clap::Command) -> clap::Command {
     })
 }
 
-fn bare(files: &[PathBuf]) -> Result<Outcome> {
+fn refuse_output_with_several_files_or_a_folder(
+    inputs: &[PathBuf],
+    output: Option<&Path>,
+    what: &str,
+) {
+    if output.is_none() {
+        return;
+    }
+    if inputs.len() > 1 {
+        usage_error(&format!(
+            "--output names one {what}; use --out-dir with several files"
+        ));
+    }
+    if inputs.iter().any(|input| input.is_dir()) {
+        usage_error(&format!(
+            "--output names one {what}; use --out-dir with a folder"
+        ));
+    }
+}
+
+fn items(arguments: Vec<PathBuf>, extension: &str) -> Result<Vec<Item>> {
+    let lists = arguments
+        .into_iter()
+        .map(|argument| {
+            if argument.is_dir() {
+                files_in_folder(&argument, extension)
+            } else {
+                Ok(vec![Item {
+                    path: argument,
+                    in_folder: false,
+                }])
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(lists.into_iter().flatten().collect())
+}
+
+fn files_in_folder(folder: &Path, extension: &str) -> Result<Vec<Item>> {
+    let listing = || format!("listing {}", folder.display());
+    let mut paths = fs::read_dir(folder)
+        .with_context(listing)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()
+        .with_context(listing)?;
+    paths.retain(|path| path.extension().is_some_and(|e| e == extension) && path.is_file());
+    paths.sort();
+    if paths.is_empty() {
+        eprintln!("no *.{extension} in {}", folder.display());
+    }
+    Ok(paths
+        .into_iter()
+        .map(|path| Item {
+            path,
+            in_folder: true,
+        })
+        .collect())
+}
+
+fn bare(files: Vec<PathBuf>) -> Result<Outcome> {
     let options = PackOptions::default();
-    let batch = Batch {
-        json: false,
-        several_files: files.len() > 1,
-    };
-    batch.each(files, |file| {
-        if is_archive(file)? {
+    let items = items(files, REPLAY_EXTENSION)?;
+    Batch { json: false }.each(&items, |item| {
+        let file = item.path.as_path();
+        if !item.in_folder && is_archive(file)? {
             unpack_one(file, &beside_or_in(file, None, without_extension)?)
         } else {
             pack_one(file, &beside_or_in(file, None, with_extension)?, &options)
@@ -551,9 +606,6 @@ fn bare(files: &[PathBuf]) -> Result<Outcome> {
 }
 
 fn is_archive(path: &Path) -> Result<bool> {
-    if path.is_dir() {
-        bail!(IsDirectory(path.to_path_buf()));
-    }
     let mut head = Vec::with_capacity(MAGIC.len());
     File::open(path)
         .and_then(|file| file.take(MAGIC.len() as u64).read_to_end(&mut head))
@@ -593,33 +645,71 @@ fn print(bytes: &[u8]) -> Result<Printed> {
 impl Batch {
     fn each(
         &self,
-        files: &[PathBuf],
-        mut work_on_one_file_failing_alone: impl FnMut(&Path) -> Result<Done>,
+        items: &[Item],
+        mut work_on_one_file_failing_alone: impl FnMut(&Item) -> Result<Done>,
     ) -> Result<Outcome> {
-        let (mut done, mut failed, mut read, mut written) = (0u64, 0u64, 0u64, 0u64);
+        let several_files = items.len() > 1;
+        let mut tally = Tally::default();
         let mut worst = Outcome::Done;
-        for file in files {
-            let report = match work_on_one_file_failing_alone(file) {
-                Ok(d) => {
-                    done += 1;
-                    read += d.read;
-                    written += d.written;
-                    if self.json {
-                        format!("{}\n", d.json)
-                    } else if self.several_files {
-                        format!("== {}\n{}", file.display(), d.text)
+        for item in items {
+            let result = work_on_one_file_failing_alone(item);
+            let (report, outcome) = self.report(item, result, several_files, &mut tally);
+            worst = worst.max(outcome);
+            if let Printed::ReaderGone = print(report.as_bytes())? {
+                return Ok(worst);
+            }
+        }
+        if several_files {
+            self.summarize(&tally, items.len())?;
+        }
+        Ok(worst)
+    }
+
+    fn report(
+        &self,
+        item: &Item,
+        result: Result<Done>,
+        several_files: bool,
+        tally: &mut Tally,
+    ) -> (String, Outcome) {
+        let input = item.path.display();
+        match result {
+            Ok(done) => {
+                tally.done += 1;
+                tally.read += done.read;
+                tally.written += done.written;
+                let report = if self.json {
+                    format!("{}\n", done.json)
+                } else if several_files {
+                    format!("== {input}\n{}", done.text)
+                } else {
+                    done.text
+                };
+                (report, Outcome::Done)
+            }
+            Err(error) => match error.downcast_ref::<OutputExists>() {
+                Some(OutputExists(output)) if item.in_folder => {
+                    tally.skipped += 1;
+                    let report = if self.json {
+                        let skipped = json!({
+                            "input": input.to_string(),
+                            "ok": true,
+                            "skipped": true,
+                            "output": output.display().to_string(),
+                        });
+                        format!("{skipped}\n")
                     } else {
-                        d.text
-                    }
+                        format!("skipped {input}: {} exists\n", output.display())
+                    };
+                    (report, Outcome::Done)
                 }
-                Err(error) => {
-                    failed += 1;
+                _ => {
+                    tally.failed += 1;
                     let outcome = Outcome::of(&error);
-                    worst = worst.max(outcome);
                     eprintln!("error: {error:#}");
-                    if self.json {
+                    let report = if self.json {
                         let failure = json!({
-                            "input": file.display().to_string(),
+                            "input": input.to_string(),
                             "ok": false,
                             "error": format!("{error:#}"),
                             "exit_code": outcome.code(),
@@ -627,26 +717,32 @@ impl Batch {
                         format!("{failure}\n")
                     } else {
                         String::new()
-                    }
+                    };
+                    (report, outcome)
                 }
-            };
-            if let Printed::ReaderGone = print(report.as_bytes())? {
-                return Ok(worst);
-            }
+            },
         }
-        if self.several_files {
-            let summary = format!(
-                "{} files: {done} done, {failed} failed; read {read} bytes, wrote {written} bytes",
-                files.len()
-            );
-            let json_lines_stay_alone_on_standard_output = self.json;
-            if json_lines_stay_alone_on_standard_output {
-                eprintln!("{summary}");
-            } else {
-                print(format!("{summary}\n").as_bytes())?;
-            }
+    }
+
+    fn summarize(&self, tally: &Tally, files: usize) -> Result<()> {
+        let Tally {
+            done,
+            skipped,
+            failed,
+            read,
+            written,
+        } = tally;
+        let summary = format!(
+            "{files} files: {done} done, {skipped} skipped, {failed} failed; read {read} bytes, \
+             wrote {written} bytes"
+        );
+        let json_lines_stay_alone_on_standard_output = self.json;
+        if json_lines_stay_alone_on_standard_output {
+            eprintln!("{summary}");
+        } else {
+            print(format!("{summary}\n").as_bytes())?;
         }
-        Ok(worst)
+        Ok(())
     }
 }
 
@@ -772,9 +868,6 @@ fn with_spinner_on_terminal<T>(message: String, work: impl FnOnce() -> T) -> T {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
-    if path.is_dir() {
-        bail!(IsDirectory(path.to_path_buf()));
-    }
     fs::read(path).with_context(|| format!("reading {}", path.display()))
 }
 
