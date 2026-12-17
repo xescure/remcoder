@@ -24,7 +24,7 @@ pub enum Method {
 }
 
 impl Method {
-    const ALL: [Method; 2] = [Method::Lzma, Method::ZstdGrouped];
+    pub const ALL: [Method; 2] = [Method::Lzma, Method::ZstdGrouped];
 
     pub const fn code(self) -> u8 {
         match self {
@@ -153,8 +153,6 @@ pub enum BackendError {
     Compress { key: ColumnKey, source: io::Error },
     #[error("compressing the column table: {0}")]
     CompressTable(#[source] io::Error),
-    #[error("unknown compression method {0}; a newer build may read it")]
-    UnknownMethod(u8),
     #[error("the column table is damaged: {0}")]
     Table(&'static str),
     #[error("column {key:?} is damaged: {problem}")]
@@ -178,7 +176,6 @@ pub fn encode(
         .iter()
         .filter(|(_, column)| !column.is_empty())
         .collect();
-    out.push(encoder.method().code());
     match encoder.method() {
         Method::Lzma => encode_per_column(&columns, encoder, out),
         Method::ZstdGrouped => encode_grouped(&columns, encoder, out),
@@ -418,16 +415,7 @@ fn take_varint(rest: &mut &[u8]) -> Result<u64, BackendError> {
     varint::take(rest).ok_or(BackendError::Table("a number is cut off or badly formed"))
 }
 
-pub fn method(section: &[u8]) -> Result<Method, BackendError> {
-    let &code = section
-        .first()
-        .ok_or(BackendError::Table("the method is missing"))?;
-    Method::from_code(code).ok_or(BackendError::UnknownMethod(code))
-}
-
-fn read_section(section: &[u8]) -> Result<Section<'_>, BackendError> {
-    let method = method(section)?;
-    let mut section = &section[1..];
+fn read_section(method: Method, mut section: &[u8]) -> Result<Section<'_>, BackendError> {
     let raw_len = take_varint(&mut section)?;
     let stored_len = take_varint(&mut section)?;
     let stored = take(&mut section, stored_len, "the table is cut off")?;
@@ -533,16 +521,16 @@ fn read_entries(rest: &mut &[u8], with_payloads: bool) -> Result<Vec<ColumnSize>
         .collect()
 }
 
-pub fn inspect(section: &[u8]) -> Result<Vec<ColumnSize>, BackendError> {
-    read_section(section).map(|section| section.sizes)
+pub fn inspect(method: Method, section: &[u8]) -> Result<Vec<ColumnSize>, BackendError> {
+    read_section(method, section).map(|section| section.sizes)
 }
 
-pub fn decode(section: &[u8]) -> Result<ColumnStore, BackendError> {
+pub fn decode(method: Method, section: &[u8]) -> Result<ColumnStore, BackendError> {
     let Section {
         method,
         sizes,
         streams,
-    } = read_section(section)?;
+    } = read_section(method, section)?;
     let columns: Vec<Vec<Stored>> = streams
         .par_iter()
         .map(|stream| decode_stream(method, &sizes[stream.columns.clone()], stream))
@@ -736,8 +724,8 @@ mod tests {
         columns
     }
 
-    fn decoded(section: &[u8]) -> Columns {
-        Columns::from(&decode(section).unwrap())
+    fn decoded(method: Method, section: &[u8]) -> Columns {
+        Columns::from(&decode(method, section).unwrap())
     }
 
     fn encoded(columns: &ColumnStore, encoder: Encoder) -> (Vec<u8>, Vec<ColumnSize>) {
@@ -751,7 +739,7 @@ mod tests {
     fn columns_round_trip_and_empty_ones_are_dropped() {
         let columns = sample();
         let (section, sizes) = encoded(&columns, Encoder::LzmaExtreme);
-        assert_eq!(inspect(&section).unwrap(), sizes);
+        assert_eq!(inspect(Method::Lzma, &section).unwrap(), sizes);
         let keys: Vec<_> = sizes.iter().map(|size| size.key).collect();
         assert_eq!(keys, [TINY, TEXT, NOISY_INTS, SMALL_INTS, WIDE_INTS]);
         let size = |key| sizes.iter().find(|size| size.key == key).unwrap();
@@ -781,21 +769,20 @@ mod tests {
 
         let mut expected = Columns::from(&columns);
         expected.0.retain(|_, column| !column.is_empty());
-        assert_eq!(decoded(&section), expected);
+        assert_eq!(decoded(Method::Lzma, &section), expected);
     }
 
     #[test]
-    fn every_encoder_round_trips_and_records_its_method() {
+    fn every_encoder_round_trips_with_its_method() {
         let columns = sample();
         let mut expected = Columns::from(&columns);
         expected.0.retain(|_, column| !column.is_empty());
         let per_column = encoded(&columns, Encoder::LzmaExtreme).1;
         for encoder in ENCODERS {
             let (section, sizes) = encoded(&columns, encoder);
-            assert_eq!(section[0], encoder.method().code());
-            assert_eq!(method(&section).unwrap(), encoder.method());
-            assert_eq!(inspect(&section).unwrap(), sizes, "{encoder:?}");
-            assert_eq!(decoded(&section), expected, "{encoder:?}");
+            let method = encoder.method();
+            assert_eq!(inspect(method, &section).unwrap(), sizes, "{encoder:?}");
+            assert_eq!(decoded(method, &section), expected, "{encoder:?}");
             let codings = |sizes: &[ColumnSize]| -> Vec<Coding> {
                 sizes.iter().map(|size| size.coding).collect()
             };
@@ -863,7 +850,10 @@ mod tests {
             .unwrap();
         let (section, sizes) = encoded(&columns, Encoder::Zstd9Grouped);
         assert_eq!(groups_of(&sizes), [0..1, 1..3]);
-        assert_eq!(decoded(&section), Columns::from(&columns));
+        assert_eq!(
+            decoded(Method::ZstdGrouped, &section),
+            Columns::from(&columns)
+        );
     }
 
     #[test]
@@ -915,7 +905,7 @@ mod tests {
             let payload: u64 = sizes.iter().map(|size| size.coded).sum();
             let overhead = section.len() as u64 - payload;
             assert!(overhead < 6000, "{overhead} bytes for 3000 columns");
-            assert_eq!(decoded(&section), Columns::from(&columns));
+            assert_eq!(decoded(encoder.method(), &section), Columns::from(&columns));
         }
     }
 
@@ -944,7 +934,7 @@ mod tests {
             for i in 0..section.len() {
                 let mut bad = section.clone();
                 bad[i] ^= 0x04;
-                refused += usize::from(decode(&bad).is_err());
+                refused += usize::from(decode(encoder.method(), &bad).is_err());
             }
             assert!(
                 refused > 30,
@@ -953,14 +943,14 @@ mod tests {
             );
             for cut in 0..section.len() {
                 assert!(
-                    decode(&section[..cut]).is_err(),
+                    decode(encoder.method(), &section[..cut]).is_err(),
                     "{encoder:?}: cut at {cut}"
                 );
             }
             let mut longer = section.clone();
             longer.push(0);
-            assert!(decode(&longer).is_err());
-            assert_eq!(decoded(&section), expected);
+            assert!(decode(encoder.method(), &longer).is_err());
+            assert_eq!(decoded(encoder.method(), &section), expected);
         }
     }
 
@@ -971,13 +961,13 @@ mod tests {
             entries
                 .iter()
                 .for_each(|entry| table.extend_from_slice(entry));
-            let mut section = vec![Method::Lzma.code(), table.len() as u8, table.len() as u8];
+            let mut section = vec![table.len() as u8, table.len() as u8];
             section.extend_from_slice(&table);
             section
         };
         let mut good = table(&[&[0, 0, 5, 2, 2], &[0, 0, 1, 1, 1]]);
         good.extend_from_slice(b"abc");
-        let columns = decode(&good).unwrap();
+        let columns = decode(Method::Lzma, &good).unwrap();
         assert_eq!(
             columns.get(&ColumnKey::new(Layer::Container, 6)),
             Some(&Stored::Bytes(b"c".to_vec()))
@@ -1018,23 +1008,16 @@ mod tests {
                 table(&[&[0, 1, 5, 3, 2, 2]]),
                 &[1, 2],
             ),
-            ("table shorter than stated", vec![0, 200, 1, 0], b""),
-            ("no method", vec![], b""),
+            ("table shorter than stated", vec![200, 1, 0], b""),
+            ("nothing at all", vec![], b""),
         ] {
             let mut section = bad;
             section.extend_from_slice(payload);
-            assert!(decode(&section).is_err(), "{problem}: {section:?}");
+            assert!(
+                decode(Method::Lzma, &section).is_err(),
+                "{problem}: {section:?}"
+            );
         }
-        let mut later = good.clone();
-        later[0] = 7;
-        assert!(matches!(
-            decode(&later),
-            Err(BackendError::UnknownMethod(7))
-        ));
-        assert!(matches!(
-            inspect(&later),
-            Err(BackendError::UnknownMethod(7))
-        ));
     }
 
     #[test]

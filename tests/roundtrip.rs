@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use made_up::{FramesMade, made_up_replay};
-use remcoder::archive::{CODEC, MAGIC, PackOptions, Packed, WRITTEN_BY, pack, unpack};
+use remcoder::archive::{MAGIC, PackOptions, Packed, WRITTEN_BY, pack, unpack};
 use remcoder::codec::Level;
 use remcoder::codec::column::BODIES;
 use remcoder::container::column::HEADER;
@@ -266,6 +266,28 @@ fn command_line_reports_sizes_as_json_and_is_the_same_at_any_thread_count() {
     assert_eq!(info["verified"], true);
     assert_eq!(info["written_by"], WRITTEN_BY);
     assert_eq!(report["written_by"], WRITTEN_BY);
+    assert_eq!(info["container_version"], 0);
+    assert_eq!(info["codecs"], report["codecs"]);
+    let codecs: Vec<(&str, &str)> = report["codecs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|codec| {
+            (
+                codec["stage"].as_str().unwrap(),
+                codec["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codecs,
+        [
+            ("level", "entities"),
+            ("message codec", "fields"),
+            ("entity codec", "class fields"),
+            ("back end", "lzma")
+        ]
+    );
     let ran = run(&["info", &path("one.remc")]);
     assert!(ran.code == 0 && ran.stdout.contains("frame commands"));
 
@@ -456,8 +478,9 @@ fn an_archive_packed_without_the_check_says_so_and_still_verifies() {
         .filter(|&i| checked[i] != unchecked[i])
         .collect();
     assert_eq!(checked.len(), unchecked.len());
-    let only_the_verified_byte = [MAGIC.len() + 4 + 1 + CODEC.len() + 1 + WRITTEN_BY.len() + 2];
-    assert_eq!(differ, only_the_verified_byte);
+    assert_eq!(differ.len(), 1);
+    let verified_at = differ[0];
+    assert_eq!((checked[verified_at], unchecked[verified_at]), (1, 2));
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -530,57 +553,73 @@ fn files_with_no_command_are_packed_or_restored_beside_themselves() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+const IGNORABLE_SECTION: &[u8] = &[0xa1, 3, b'n', b'e', b'w'];
+const REQUIRED_SECTION: &[u8] = &[0x21, 3, b'n', b'e', b'w'];
+
+fn with_writer(archive: &[u8], version: &str) -> Vec<u8> {
+    let writer_tag_at = MAGIC.len() + 1;
+    let written_by_len = usize::from(archive[writer_tag_at + 1]);
+    let mut rebuilt = archive[..=writer_tag_at].to_vec();
+    rebuilt.push(u8::try_from(version.len()).unwrap());
+    rebuilt.extend_from_slice(version.as_bytes());
+    rebuilt.extend_from_slice(&archive[writer_tag_at + 2 + written_by_len..]);
+    rebuilt
+}
+
 #[test]
-fn foreign_magic_other_formats_and_unknown_methods_exit_3() {
+fn foreign_magic_other_versions_and_unknown_sections_exit_3() {
     let (replay, _) = made_up_replay();
     let (dir, path) = scratch("cli-formats");
     fs::write(path("match.dem"), &replay).unwrap();
     assert_eq!(run(&["pack", &path("match.dem"), "--level", "raw"]).code, 0);
     let archive = fs::read(path("match.dem.remc")).unwrap();
+    assert_eq!(with_writer(&archive, WRITTEN_BY), archive);
 
     let mut foreign = archive.clone();
     foreign[..MAGIC.len()].copy_from_slice(b"FOREIGN!");
-    fs::write(path("foreign.remc"), &foreign).unwrap();
     let mut other = archive.clone();
     other[MAGIC.len()] = 7;
-    fs::write(path("other.remc"), &other).unwrap();
-    for command in ["verify", "info", "unpack"] {
-        let ran = run(&[command, &path("foreign.remc")]);
-        assert_eq!(
-            ran.code, DAMAGED_OR_NOT_AN_ARCHIVE,
-            "{command}: {}",
-            ran.stderr
-        );
-        assert!(ran.stderr.contains("not a"), "{}", ran.stderr);
-        let ran = run(&[command, &path("other.remc")]);
-        assert_eq!(
-            ran.code, DAMAGED_OR_NOT_AN_ARCHIVE,
-            "{command}: {}",
-            ran.stderr
-        );
-        assert!(ran.stderr.contains("format 7"), "{}", ran.stderr);
-    }
-
-    let method_at = MAGIC.len() + 4 + 1 + CODEC.len() + 1 + WRITTEN_BY.len() + 4 + 8 + 32;
-    let mut later = archive.clone();
-    later[method_at] = 9;
-    fs::write(path("later.remc"), &later).unwrap();
-    for command in ["verify", "info", "unpack"] {
-        let ran = run(&[command, &path("later.remc")]);
-        assert_eq!(
-            ran.code, DAMAGED_OR_NOT_AN_ARCHIVE,
-            "{command}: {}",
-            ran.stderr
-        );
-        assert!(
-            ran.stderr.contains("unknown compression method 9"),
-            "{}",
-            ran.stderr
-        );
-    }
-    for name in ["foreign", "other", "later"] {
+    let required = [&archive[..], REQUIRED_SECTION].concat();
+    let newer = with_writer(&required, "999.0.0");
+    let upgrade = format!("written by remcoder 999.0.0, this is {WRITTEN_BY}: upgrade to read it");
+    for (name, bad, message) in [
+        ("foreign", foreign, "not a remcoder archive"),
+        (
+            "other",
+            other,
+            "damaged: this version of remcoder does not know its container version 7",
+        ),
+        (
+            "required",
+            required,
+            "damaged: this version of remcoder does not know its required section 33",
+        ),
+        ("newer", newer, upgrade.as_str()),
+    ] {
+        fs::write(path(&format!("{name}.remc")), &bad).unwrap();
+        for command in ["verify", "info", "unpack"] {
+            let ran = run(&[command, &path(&format!("{name}.remc"))]);
+            assert_eq!(
+                ran.code, DAMAGED_OR_NOT_AN_ARCHIVE,
+                "{name} {command}: {}",
+                ran.stderr
+            );
+            assert!(ran.stderr.contains(message), "{name}: {}", ran.stderr);
+        }
         assert!(!dir.join(name).exists(), "{name}");
     }
+
+    let ignorable = [&archive[..], IGNORABLE_SECTION].concat();
+    fs::write(path("ignorable.remc"), &ignorable).unwrap();
+    assert_eq!(run(&["verify", &path("ignorable.remc")]).code, 0);
+    let ran = run(&[
+        "unpack",
+        &path("ignorable.remc"),
+        "-o",
+        &path("ignorable.dem"),
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(fs::read(path("ignorable.dem")).unwrap(), replay);
     fs::remove_dir_all(&dir).unwrap();
 }
 

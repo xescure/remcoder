@@ -5,6 +5,7 @@ pub mod codec;
 pub mod columns;
 pub mod container;
 pub mod entity;
+pub mod format;
 pub mod messages;
 pub mod pb;
 pub mod snappy;
