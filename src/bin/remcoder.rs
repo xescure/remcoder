@@ -16,6 +16,7 @@ use remcoder::archive::{
 use remcoder::backend::ColumnSize;
 use remcoder::codec::Level;
 use remcoder::columns::{ColumnKey, Layer};
+use remcoder::format::{CONTAINER_VERSION, KnownCodec};
 use remcoder::steam;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1605,6 +1606,20 @@ fn layers_json(columns: &[ColumnSize]) -> Value {
         .collect()
 }
 
+fn codecs_json(codecs: &[KnownCodec]) -> Value {
+    codecs
+        .iter()
+        .map(|known| {
+            json!({
+                "stage": known.codec.stage.name(),
+                "id": known.codec.id,
+                "name": known.name,
+                "version": known.codec.version,
+            })
+        })
+        .collect()
+}
+
 fn pack_json(input: &Input, output: &Target, report: &Report) -> Value {
     let counts = &report.counts;
     let (side_raw, side_coded) = report.snappy_side();
@@ -1613,6 +1628,8 @@ fn pack_json(input: &Input, output: &Target, report: &Report) -> Value {
         "ok": true,
         "output": output.json_name(),
         "format": "experimental",
+        "container_version": CONTAINER_VERSION,
+        "codecs": codecs_json(&report.codecs),
         "original_bytes": report.original,
         "archive_bytes": report.archive,
         "sha256": hex(&report.sha256),
@@ -1656,6 +1673,8 @@ fn info_json(archive: &Input, info: &Info) -> Value {
         "ok": true,
         "archive": archive.json_name(),
         "format": "experimental",
+        "container_version": info.container_version,
+        "codecs": codecs_json(&info.codecs),
         "archive_bytes": info.archive,
         "original_bytes": info.original,
         "sha256": hex(&info.sha256),
@@ -1668,6 +1687,13 @@ fn info_json(archive: &Input, info: &Info) -> Value {
     })
 }
 
+fn codecs_text(codecs: &[KnownCodec]) -> String {
+    codecs
+        .iter()
+        .map(|known| format!("codec     {}, {}\n", known.codec, known.name))
+        .collect()
+}
+
 fn info_text(info: &Info) -> String {
     let verified = if info.verified {
         "yes, restored and compared by pack"
@@ -1675,13 +1701,15 @@ fn info_text(info: &Info) -> String {
         "NO: packed with --no-verify; run verify before trusting it"
     };
     let mut text = format!(
-        "original  {:>12} bytes  sha256 {}\narchive   {:>12} bytes\nlevel     {}\nprofile   {}\nverified  {verified}\nformat    experimental\nwritten   by version {}\n\n{:<26}{:>9}{:>13}{:>13}\n",
+        "original  {:>12} bytes  sha256 {}\narchive   {:>12} bytes\nlevel     {}\nprofile   {}\nverified  {verified}\nformat    experimental, container version {}\nwritten   by version {}\n{}\n{:<26}{:>9}{:>13}{:>13}\n",
         info.original,
         hex(&info.sha256),
         info.archive,
         info.level.name(),
         info.profile.name(),
+        info.container_version,
         info.written_by,
+        codecs_text(&info.codecs),
         "column",
         "coding",
         "raw bytes",

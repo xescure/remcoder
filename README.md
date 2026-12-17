@@ -4,21 +4,67 @@ The format is experimental: format number 0, and an archive is only promised to 
 
 Fixed-width integers are little-endian. A varint is unsigned LEB128 in its shortest form.
 
-### Header
+### File
 
 | field | type | meaning |
 |---|---|---|
 | magic | 8 bytes | `REMCODER` |
-| format | u32 | `0` |
-| codec | u8 length, then that many bytes | layout name, `experimental-columns-2`; another build refuses an archive whose codec differs |
-| written by | u8 length, then that many bytes | version of the tool that wrote the archive, printable ASCII; shown by `info`, checked only for its form |
-| level | u8 | level code |
-| profile | u8 | profile code |
-| verified | u8 | verified code |
-| priors | u8 | `0`, none; the only value accepted |
-| original size | u64 | size of the original file in bytes |
-| original SHA-256 | 32 bytes | hash of the original file, checked after restoring |
-| back end section | the rest | see below |
+| container version | u8 | `0`, the format number |
+| sections | the rest | one after another; the last ends at the last byte of the file |
+
+### Sections
+
+| field | type | meaning |
+|---|---|---|
+| tag | u8 | which section; bit 7 set means a reader that does not know the tag may skip it |
+| length | varint | payload length in bytes |
+| payload | length bytes | |
+
+| tag | section | payload |
+|---|---|---|
+| 1 | writer | version of the tool that wrote the archive, 1 to 64 printable ASCII bytes; shown by `info` |
+| 2 | original | size of the original file in bytes as a varint, then its SHA-256 (32 bytes), checked after restoring |
+| 3 | made | profile code (u8), then verified code (u8) |
+| 4 | codecs | one entry per stage the level uses, see below |
+| 5 | columns | the column table and the streams, see below |
+
+| rule | |
+|---|---|
+| order | the writer section comes first, in every container version; the other known sections follow in tag order |
+| required | all five known sections, each exactly once |
+| unknown tag with bit 7 set | skipped, anywhere after the writer section |
+| unknown tag with bit 7 clear | the archive is refused |
+| length | never past the end of the file; nothing is allocated from a length |
+| known payloads | exactly their fields, nothing after the last one |
+
+### Codecs
+
+| field | type |
+|---|---|
+| stage | u8 |
+| id | varint |
+| version | varint |
+
+Entries are in stage order, and exactly the stages the level uses are present.
+
+| stage | name | present | id | version |
+|---|---|---|---|---|
+| 0 | level | always | level code | `0`: the container walk, the snappy rebuild and the raw codec |
+| 1 | message codec | levels 1 and 2 | `0`, fields | `0` |
+| 2 | entity codec | level 2 | `0`, class fields | `0` |
+| 3 | back end | always | method code | `0` |
+
+### Refusals
+
+All end with exit code 3.
+
+| the archive | the writer section names | message |
+|---|---|---|
+| has an unknown container version, required section, stage, id or version | a newer version than this one | written by remcoder X, this is Y: upgrade to read it |
+| the same | this version, an older one, or none readable | damaged |
+| breaks any other rule above | any | damaged |
+
+A version is newer when its MAJOR.MINOR.PATCH numbers are larger.
 
 ### Codes
 
@@ -39,21 +85,27 @@ Fixed-width integers are little-endian. A varint is unsigned LEB128 in its short
 | 1 | restored and compared by `pack` before it was written |
 | 2 | packed with `--no-verify` |
 
-Profile and verified codes take one bit each, so a single flipped bit never turns one valid value into another. The profile must go with the method of the back end section.
-
 | method | name | streams |
 |---|---|---|
 | 0 | lzma | one stream per column |
 | 1 | zstd grouped | the columns of one layer joined, up to 32 MiB of raw bytes per stream |
 
-### Back end section
+A single flipped bit in a code never gives another valid combination:
+
+| code | guarded by |
+|---|---|
+| profile, verified | one bit each |
+| level | the stages present must be exactly those of the level |
+| method | it must go with the profile |
+| stage | stage order and the stages of the level |
+
+### Columns section
 
 | field | type | meaning |
 |---|---|---|
-| method | u8 | method code |
 | table raw length | varint | |
 | table stored length | varint | equal to the raw length if the table is stored as it is |
-| table | bytes | compressed by the method unless stored as it is |
+| table | bytes | compressed by the method of the back end unless stored as it is |
 | streams | bytes | one after another, in table order |
 
 The table is a varint count of columns, then one entry per column in key order (layer code, then id):

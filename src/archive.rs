@@ -11,19 +11,17 @@ use crate::backend::{self, BackendError, ColumnSize, Encoder, Method};
 use crate::codec::{self, CodecFactory, FrameCodec, Level, RawCodec};
 use crate::columns::{ColumnKey, ColumnReader, ColumnStore, Columns, JoinError, Layer, SplitError};
 use crate::container::{self, Command};
+use crate::format::{self, CONTAINER_VERSION, Codec, KnownCodec, Stage, Tag};
 use crate::snappy::{self, Storage, Unwrapped};
+use crate::varint;
 
 pub const MAGIC: &[u8; 8] = b"REMCODER";
-const EXPERIMENTAL_FORMAT: u32 = 0;
-pub const FORMAT: u32 = EXPERIMENTAL_FORMAT;
 pub const WRITTEN_BY: &str = env!("CARGO_PKG_VERSION");
-pub const CODEC: &str = "experimental-columns-2";
 
 const FRAMES_PER_PARALLEL_BATCH: usize = 4096;
 
 const VERIFIED: u8 = 1;
 const NOT_VERIFIED: u8 = 2;
-const NO_PRIORS: u8 = 0;
 
 const SPLIT_BY_CODEC: u64 = 0;
 const STORED_RAW: u64 = 1;
@@ -71,22 +69,45 @@ impl Profile {
 }
 
 #[derive(Debug, Error)]
+pub enum Unknown {
+    #[error("container version {0}")]
+    ContainerVersion(u8),
+    #[error("required section {0}")]
+    Section(u8),
+    #[error("stage {0}")]
+    Stage(u8),
+    #[error("{0}")]
+    Codec(Codec),
+}
+
+#[derive(Debug, Error)]
 pub enum UnpackError {
     #[error("not a remcoder archive")]
     NotAnArchive,
-    #[error("the archive is cut off in its header")]
-    HeaderCutOff,
+    #[error("the archive is cut off")]
+    CutOff,
+    #[error("the archive is damaged: this version of remcoder does not know its {0}")]
+    Unknown(Unknown),
     #[error(
-        "the archive is format {format}, codec {codec:?}, and this build reads only \
-         format {FORMAT}, codec {CODEC:?}; restore it with the build that wrote it"
+        "the archive was written by remcoder {written_by}, this is {WRITTEN_BY}: upgrade to read it; \
+         this version does not know its {unknown}"
     )]
-    OtherFormat { format: u32, codec: String },
+    Newer {
+        written_by: String,
+        unknown: Unknown,
+    },
+    #[error("the archive is damaged: it does not begin with the writer section")]
+    NoWriterFirst,
     #[error("the archive is damaged: the version that wrote it is not readable")]
     WrittenBy,
-    #[error("the archive needs a priors file, which this codec does not have")]
-    NeedsPriors,
-    #[error("the archive is damaged: unknown level {0}")]
-    UnknownLevel(u8),
+    #[error("the archive is damaged: its {} section is out of place", .0.name())]
+    OutOfPlace(Tag),
+    #[error("the archive is damaged: its {} section is missing", .0.name())]
+    Missing(Tag),
+    #[error("the archive is damaged: its {} section is malformed", .0.name())]
+    Malformed(Tag),
+    #[error("the archive is damaged: its codecs do not go together")]
+    CodecsDoNotFit,
     #[error("the archive is damaged: unknown profile {0}")]
     UnknownProfile(u8),
     #[error("the archive is damaged: unknown verified flag {0}")]
@@ -201,6 +222,7 @@ pub struct Report {
     pub verified: bool,
     pub requested: Level,
     pub level: Level,
+    pub codecs: Vec<KnownCodec>,
     pub stepped_down: Vec<SteppedDown>,
     pub columns: Vec<ColumnSize>,
     pub names: BTreeMap<ColumnKey, String>,
@@ -568,33 +590,38 @@ struct Made {
     verified: bool,
 }
 
-fn write_header_before_backend_section(original: &[u8], sha256: &[u8; 32], made: Made) -> Vec<u8> {
-    let mut out = Vec::new();
+fn verified_code(verified: bool) -> u8 {
+    if verified { VERIFIED } else { NOT_VERIFIED }
+}
+
+fn write_archive(original: &[u8], sha256: &[u8; 32], made: Made, columns: &[u8]) -> Vec<u8> {
+    let mut facts = Vec::with_capacity(varint::len(original.len() as u64) + sha256.len());
+    varint::write(&mut facts, original.len() as u64);
+    facts.extend_from_slice(sha256);
+    let codecs = format::recorded(made.level, made.profile.encoder().method());
+    let mut out = Vec::with_capacity(columns.len() + 128);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT.to_le_bytes());
-    out.push(CODEC.len() as u8);
-    out.extend_from_slice(CODEC.as_bytes());
-    out.push(WRITTEN_BY.len() as u8);
-    out.extend_from_slice(WRITTEN_BY.as_bytes());
-    out.push(made.level.code());
-    out.push(made.profile.code());
-    out.push(if made.verified {
-        VERIFIED
-    } else {
-        NOT_VERIFIED
-    });
-    out.push(NO_PRIORS);
-    out.extend_from_slice(&(original.len() as u64).to_le_bytes());
-    out.extend_from_slice(sha256);
+    out.push(CONTAINER_VERSION);
+    format::write_section(&mut out, Tag::Writer, WRITTEN_BY.as_bytes());
+    format::write_section(&mut out, Tag::Original, &facts);
+    format::write_section(
+        &mut out,
+        Tag::Made,
+        &[made.profile.code(), verified_code(made.verified)],
+    );
+    format::write_section(&mut out, Tag::Codecs, &format::write_codecs(&codecs));
+    format::write_section(&mut out, Tag::Columns, columns);
     out
 }
 
 struct Parsed<'a> {
     written_by: &'a str,
     made: Made,
+    codecs: Vec<KnownCodec>,
+    method: Method,
     size: u64,
     sha256: [u8; 32],
-    section: &'a [u8],
+    columns: &'a [u8],
 }
 
 #[derive(Debug)]
@@ -603,6 +630,8 @@ pub struct Info {
     pub original: u64,
     pub sha256: [u8; 32],
     pub written_by: String,
+    pub container_version: u8,
+    pub codecs: Vec<KnownCodec>,
     pub level: Level,
     pub profile: Profile,
     pub verified: bool,
@@ -610,15 +639,108 @@ pub struct Info {
 }
 
 fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8], UnpackError> {
-    let (head, tail) = rest.split_at_checked(n).ok_or(UnpackError::HeaderCutOff)?;
+    let (head, tail) = rest.split_at_checked(n).ok_or(UnpackError::CutOff)?;
     *rest = tail;
     Ok(head)
 }
 
 fn take_array<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], UnpackError> {
-    take(rest, N)?
-        .try_into()
-        .map_err(|_| UnpackError::HeaderCutOff)
+    take(rest, N)?.try_into().map_err(|_| UnpackError::CutOff)
+}
+
+fn written_by(payload: &[u8]) -> Result<&str, UnpackError> {
+    std::str::from_utf8(payload)
+        .ok()
+        .filter(|version| format::is_readable_writer(version))
+        .ok_or(UnpackError::WrittenBy)
+}
+
+fn first_section_as_writer<'a>(rest: &mut &'a [u8]) -> Result<&'a str, UnpackError> {
+    let first = format::next_section(rest).ok_or(UnpackError::CutOff)?;
+    if first.tag != Tag::Writer.code() {
+        return Err(UnpackError::NoWriterFirst);
+    }
+    written_by(first.payload)
+}
+
+fn refusal(newer_writer: Option<&str>, unknown: Unknown) -> UnpackError {
+    match newer_writer {
+        Some(written_by) => UnpackError::Newer {
+            written_by: written_by.to_owned(),
+            unknown,
+        },
+        None => UnpackError::Unknown(unknown),
+    }
+}
+
+fn original(payload: &[u8]) -> Result<(u64, [u8; 32]), UnpackError> {
+    let malformed = || UnpackError::Malformed(Tag::Original);
+    let mut rest = payload;
+    let size = varint::take(&mut rest).ok_or_else(malformed)?;
+    let sha256 = rest.try_into().map_err(|_| malformed())?;
+    Ok((size, sha256))
+}
+
+fn made(payload: &[u8]) -> Result<(Profile, bool), UnpackError> {
+    let &[profile, verified] = payload else {
+        return Err(UnpackError::Malformed(Tag::Made));
+    };
+    let profile = Profile::from_code(profile).ok_or(UnpackError::UnknownProfile(profile))?;
+    let verified = match verified {
+        VERIFIED => true,
+        NOT_VERIFIED => false,
+        other => return Err(UnpackError::UnknownVerified(other)),
+    };
+    Ok((profile, verified))
+}
+
+fn codecs(
+    payload: &[u8],
+    refuse: impl Fn(Unknown) -> UnpackError,
+) -> Result<(Vec<KnownCodec>, Level, Method), UnpackError> {
+    let malformed = || UnpackError::Malformed(Tag::Codecs);
+    let mut rest = payload;
+    let mut known = Vec::with_capacity(Stage::ALL.len());
+    while let Some((&stage, mut after)) = rest.split_first() {
+        if known.len() == Stage::ALL.len() {
+            return Err(malformed());
+        }
+        let stage = Stage::from_code(stage).ok_or_else(|| refuse(Unknown::Stage(stage)))?;
+        let id = varint::take(&mut after).ok_or_else(malformed)?;
+        let version = varint::take(&mut after).ok_or_else(malformed)?;
+        rest = after;
+        let codec = Codec { stage, id, version };
+        known.push(format::known(codec).ok_or_else(|| refuse(Unknown::Codec(codec)))?);
+    }
+    let level = format::level_of(&known).ok_or(UnpackError::CodecsDoNotFit)?;
+    let method = format::method_of(&known).ok_or(UnpackError::CodecsDoNotFit)?;
+    if known != format::recorded(level, method) {
+        return Err(UnpackError::CodecsDoNotFit);
+    }
+    Ok((known, level, method))
+}
+
+type Payloads<'a> = [Option<&'a [u8]>; Tag::IN_ORDER.len()];
+
+fn sections_after_the_writer(
+    mut rest: &[u8],
+    refuse: impl Fn(Unknown) -> UnpackError,
+) -> Result<Payloads<'_>, UnpackError> {
+    let mut found: Payloads<'_> = [None; Tag::IN_ORDER.len()];
+    let mut last = Tag::Writer;
+    while !rest.is_empty() {
+        let section = format::next_section(&mut rest).ok_or(UnpackError::CutOff)?;
+        match Tag::from_code(section.tag) {
+            Some(tag) if tag > last => {
+                found[tag.index()] = Some(section.payload);
+                last = tag;
+            }
+            Some(tag) => return Err(UnpackError::OutOfPlace(tag)),
+            None if format::may_be_ignored(section.tag) => {}
+            None => return Err(refuse(Unknown::Section(section.tag))),
+        }
+    }
+    Ok(found)
 }
 
 fn parse(archive: &[u8]) -> Result<Parsed<'_>, UnpackError> {
@@ -626,34 +748,24 @@ fn parse(archive: &[u8]) -> Result<Parsed<'_>, UnpackError> {
     if take(&mut rest, MAGIC.len()).ok() != Some(MAGIC) {
         return Err(UnpackError::NotAnArchive);
     }
-    let format = u32::from_le_bytes(take_array(&mut rest)?);
-    let [codec_len] = take_array(&mut rest)?;
-    let codec = take(&mut rest, usize::from(codec_len))?;
-    if format != FORMAT || codec != CODEC.as_bytes() {
-        return Err(UnpackError::OtherFormat {
-            format,
-            codec: String::from_utf8_lossy(codec).into_owned(),
-        });
-    }
-    let [written_by_len] = take_array(&mut rest)?;
-    let written_by = std::str::from_utf8(take(&mut rest, usize::from(written_by_len))?)
+    let [container_version] = take_array(&mut rest)?;
+    let writer = first_section_as_writer(&mut rest);
+    let newer_writer = writer
+        .as_ref()
         .ok()
-        .filter(|version| !version.is_empty() && version.bytes().all(|b| b.is_ascii_graphic()))
-        .ok_or(UnpackError::WrittenBy)?;
-    let [level, profile, verified, priors] = take_array(&mut rest)?;
-    let level = Level::from_code(level).ok_or(UnpackError::UnknownLevel(level))?;
-    let profile = Profile::from_code(profile).ok_or(UnpackError::UnknownProfile(profile))?;
-    let verified = match verified {
-        VERIFIED => true,
-        NOT_VERIFIED => false,
-        other => return Err(UnpackError::UnknownVerified(other)),
-    };
-    if priors != NO_PRIORS {
-        return Err(UnpackError::NeedsPriors);
+        .copied()
+        .filter(|written_by| format::is_newer(written_by, WRITTEN_BY));
+    let refuse = |unknown| refusal(newer_writer, unknown);
+    if container_version != CONTAINER_VERSION {
+        return Err(refuse(Unknown::ContainerVersion(container_version)));
     }
-    let size = u64::from_le_bytes(take_array(&mut rest)?);
-    let sha256 = take_array(&mut rest)?;
-    let method = backend::method(rest)?;
+    let written_by = writer?;
+    let found = sections_after_the_writer(rest, refuse)?;
+    let payload = |tag: Tag| found[tag.index()].ok_or(UnpackError::Missing(tag));
+    let (size, sha256) = original(payload(Tag::Original)?)?;
+    let (profile, verified) = made(payload(Tag::Made)?)?;
+    let (codecs, level, method) = codecs(payload(Tag::Codecs)?, refuse)?;
+    let columns = payload(Tag::Columns)?;
     if method != profile.encoder().method() {
         return Err(UnpackError::ProfileAndMethod { profile, method });
     }
@@ -664,9 +776,11 @@ fn parse(archive: &[u8]) -> Result<Parsed<'_>, UnpackError> {
             profile,
             verified,
         },
+        codecs,
+        method,
         size,
         sha256,
-        section: rest,
+        columns,
     })
 }
 
@@ -677,10 +791,12 @@ pub fn inspect(archive: &[u8]) -> Result<Info, UnpackError> {
         original: parsed.size,
         sha256: parsed.sha256,
         written_by: parsed.written_by.to_owned(),
+        container_version: CONTAINER_VERSION,
         level: parsed.made.level,
         profile: parsed.made.profile,
         verified: parsed.made.verified,
-        columns: backend::inspect(parsed.section)?,
+        columns: backend::inspect(parsed.method, parsed.columns)?,
+        codecs: parsed.codecs,
     })
 }
 
@@ -731,8 +847,10 @@ fn pack_at(
         profile: options.profile,
         verified: options.verify,
     };
-    let mut archive = write_header_before_backend_section(file, sha256, made);
-    let sizes = backend::encode(&columns, options.profile.encoder(), &mut archive)?;
+    let mut section = Vec::new();
+    let sizes = backend::encode(&columns, options.profile.encoder(), &mut section)?;
+    let archive = write_archive(file, sha256, made, &section);
+    drop(section);
     let names = sizes
         .iter()
         .filter_map(|size| Some((size.key, codec.column_name(size.key)?)))
@@ -780,6 +898,7 @@ pub fn pack(file: &[u8], options: &PackOptions<'_>) -> Result<Packed, PackError>
                     verified: options.verify,
                     requested: options.level,
                     level,
+                    codecs: format::recorded(level, options.profile.encoder().method()),
                     stepped_down,
                     columns: sizes,
                     names,
@@ -803,7 +922,7 @@ pub fn unpack_with(archive: &[u8], codecs: CodecFactory<'_>) -> Result<Vec<u8>, 
     let parsed = parse(archive)?;
     let level = parsed.made.level;
     let mut codec = codecs(level).ok_or(UnpackError::NoCodec(level))?;
-    let columns = backend::decode(parsed.section)?;
+    let columns = backend::decode(parsed.method, parsed.columns)?;
 
     let file = join(&columns, level, codec.as_mut(), parsed.size)?;
     if file.len() as u64 != parsed.size {
@@ -824,6 +943,8 @@ pub fn unpack_with(archive: &[u8], codecs: CodecFactory<'_>) -> Result<Vec<u8>, 
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
     use crate::columns::{Column, ColumnWriter};
 
@@ -1003,6 +1124,49 @@ mod tests {
         assert_eq!(one, on(7));
     }
 
+    fn payloads(archive: &[u8]) -> Vec<(u8, Range<usize>)> {
+        let mut rest = &archive[MAGIC.len() + 1..];
+        std::iter::from_fn(|| {
+            let section = format::next_section(&mut rest)?;
+            let end = archive.len() - rest.len();
+            Some((section.tag, end - section.payload.len()..end))
+        })
+        .collect()
+    }
+
+    fn payload_of(archive: &[u8], tag: Tag) -> Range<usize> {
+        payloads(archive)
+            .into_iter()
+            .find(|(found, _)| *found == tag.code())
+            .map(|(_, payload)| payload)
+            .unwrap()
+    }
+
+    type Sections = Vec<(u8, Vec<u8>)>;
+
+    fn rebuilt(archive: &[u8], edit: impl FnOnce(&mut Sections)) -> Vec<u8> {
+        let mut sections: Sections = payloads(archive)
+            .into_iter()
+            .map(|(tag, payload)| (tag, archive[payload].to_vec()))
+            .collect();
+        edit(&mut sections);
+        let mut out = archive[..MAGIC.len() + 1].to_vec();
+        for (tag, payload) in sections {
+            out.push(tag);
+            varint::write(&mut out, payload.len() as u64);
+            out.extend_from_slice(&payload);
+        }
+        out
+    }
+
+    #[test]
+    fn sections_are_rebuilt_byte_for_byte() {
+        let archive = pack(&frames_of_every_kind(), &raw_level()).unwrap().archive;
+        assert_eq!(rebuilt(&archive, |_| {}), archive);
+        let tags: Vec<u8> = payloads(&archive).iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, Tag::IN_ORDER.map(Tag::code));
+    }
+
     #[test]
     fn a_damaged_archive_is_refused_or_restores_the_original() {
         let file = replay(&[
@@ -1017,8 +1181,8 @@ mod tests {
                 ..raw_level()
             };
             let archive = pack(&file, &options).unwrap().archive;
-            let header_end = archive.len() - parse(&archive).unwrap().section.len();
-            let written_by = written_by_at()..written_by_at() + WRITTEN_BY.len();
+            let columns_start = payload_of(&archive, Tag::Columns).start;
+            let written_by = payload_of(&archive, Tag::Writer);
             let mut flips_restoring_the_original = 0;
             for i in 0..archive.len() {
                 for bit in [0x01, 0x10, 0x80] {
@@ -1032,7 +1196,7 @@ mod tests {
                                 "{profile:?}: flip at {i} gave a wrong file"
                             );
                             assert!(
-                                i > header_end || written_by.contains(&i),
+                                i >= columns_start || written_by.contains(&i),
                                 "{profile:?}: flip at {i} of the header ignored"
                             );
                             flips_restoring_the_original += 1;
@@ -1044,6 +1208,24 @@ mod tests {
                 flips_restoring_the_original <= archive.len() / 8,
                 "{profile:?}: {flips_restoring_the_original} flips were ignored"
             );
+            for start in 0..columns_start {
+                let mut zeroed = archive.clone();
+                let end = (start + 4).min(archive.len());
+                zeroed[start..end].fill(0);
+                if zeroed != archive {
+                    assert!(unpack(&zeroed).is_err(), "{profile:?}: zeros at {start}");
+                }
+            }
+            for (_, payload) in payloads(&archive) {
+                let length_at = payload.start - varint::len(payload.len() as u64);
+                let mut huge = archive[..length_at].to_vec();
+                varint::write(&mut huge, u64::MAX);
+                huge.extend_from_slice(&archive[payload.start..]);
+                assert!(
+                    unpack(&huge).is_err(),
+                    "{profile:?}: huge length at {length_at}"
+                );
+            }
             for cut in 0..archive.len() {
                 assert!(
                     unpack(&archive[..cut]).is_err(),
@@ -1075,6 +1257,8 @@ mod tests {
                 let info = inspect(&archive).unwrap();
                 assert_eq!((info.profile, info.verified), (profile, verify));
                 assert_eq!(info.columns, report.columns);
+                assert_eq!(info.codecs, report.codecs);
+                assert_eq!(info.container_version, CONTAINER_VERSION);
                 let text = report.to_string();
                 assert!(
                     text.contains(&format!("profile   {}", profile.name())),
@@ -1088,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_magic_other_formats_and_a_profile_that_does_not_fit_are_refused() {
+    fn a_foreign_magic_another_container_version_and_a_profile_that_does_not_fit_are_refused() {
         let archive = pack(b"abc", &raw_level()).unwrap().archive;
         let mut foreign = archive.clone();
         foreign[..MAGIC.len()].copy_from_slice(b"FOREIGN!");
@@ -1097,16 +1281,19 @@ mod tests {
         let mut later = archive.clone();
         later[MAGIC.len()] = 7;
         let error = unpack(&later).unwrap_err();
-        assert!(matches!(error, UnpackError::OtherFormat { format: 7, .. }));
-        assert!(error.to_string().contains("build that wrote it"), "{error}");
+        assert!(matches!(
+            error,
+            UnpackError::Unknown(Unknown::ContainerVersion(7))
+        ));
+        assert!(error.to_string().contains("container version 7"), "{error}");
 
         let info = inspect(&archive).unwrap();
         assert_eq!(info.written_by, WRITTEN_BY);
         let mut unreadable = archive.clone();
-        unreadable[written_by_at()] = b' ';
+        unreadable[payload_of(&archive, Tag::Writer).start] = b' ';
         assert!(matches!(unpack(&unreadable), Err(UnpackError::WrittenBy)));
 
-        let profile_at = written_by_at() + WRITTEN_BY.len() + 1;
+        let profile_at = payload_of(&archive, Tag::Made).start;
         assert_eq!(archive[profile_at], Profile::Balanced.code());
         let with = |at: usize, value: u8| {
             let mut changed = archive.clone();
@@ -1122,18 +1309,18 @@ mod tests {
         ));
         let max_shares_the_method_of_balanced = with(profile_at, Profile::Max.code());
         assert_eq!(max_shares_the_method_of_balanced.unwrap(), b"abc");
-        let verified_at = profile_at + 1;
         assert!(matches!(
-            with(verified_at, 0),
+            with(profile_at + 1, 0),
             Err(UnpackError::UnknownVerified(0))
         ));
-        let priors_at = verified_at + 1;
-        let size_at = priors_at + 1;
-        let sha256_at = size_at + 8;
-        let method_at = sha256_at + 32;
+        let back_end_id_at = payload_of(&archive, Tag::Codecs).end - 2;
         assert!(matches!(
-            with(method_at, 9),
-            Err(UnpackError::Columns(BackendError::UnknownMethod(9)))
+            with(back_end_id_at, 9),
+            Err(UnpackError::Unknown(Unknown::Codec(Codec {
+                stage: Stage::BackEnd,
+                id: 9,
+                version: 0
+            })))
         ));
     }
 
@@ -1147,20 +1334,187 @@ mod tests {
         }
     }
 
-    fn written_by_at() -> usize {
-        MAGIC.len() + 4 + 1 + CODEC.len() + 1
+    const IGNORABLE: u8 = format::MAY_BE_IGNORED | 0x21;
+    const REQUIRED: u8 = 0x21;
+
+    #[test]
+    fn an_unknown_section_that_may_be_ignored_is_skipped_and_an_unknown_required_one_refused() {
+        let archive = pack(b"abc", &raw_level()).unwrap().archive;
+        for at in 1..=Tag::IN_ORDER.len() {
+            let with = |tag: u8| {
+                rebuilt(&archive, |sections| {
+                    sections.insert(at, (tag, b"from a later version".to_vec()))
+                })
+            };
+            assert_eq!(unpack(&with(IGNORABLE)).unwrap(), b"abc", "at {at}");
+            assert_eq!(
+                inspect(&with(IGNORABLE)).unwrap().columns,
+                inspect(&archive).unwrap().columns
+            );
+            let error = unpack(&with(REQUIRED)).unwrap_err();
+            assert!(
+                matches!(error, UnpackError::Unknown(Unknown::Section(REQUIRED))),
+                "at {at}: {error}"
+            );
+            assert!(
+                error.to_string().contains("damaged") && error.to_string().contains("section 33"),
+                "{error}"
+            );
+        }
+        let ignorable_first = rebuilt(&archive, |sections| {
+            sections.insert(0, (IGNORABLE, Vec::new()))
+        });
+        assert!(matches!(
+            unpack(&ignorable_first),
+            Err(UnpackError::NoWriterFirst)
+        ));
     }
 
     #[test]
-    fn archives_of_another_codec_are_refused_by_name() {
-        let mut archive = pack(b"abc", &raw_level()).unwrap().archive;
-        let last_codec_byte_at = MAGIC.len() + 4 + 1 + CODEC.len() - 1;
-        archive[last_codec_byte_at] = b'X';
-        let err = unpack(&archive).unwrap_err().to_string();
-        assert!(err.contains("columns-X") && err.contains(CODEC), "{err}");
+    fn sections_out_of_order_repeated_or_missing_are_refused() {
+        let archive = pack(b"abc", &raw_level()).unwrap().archive;
+        let refused = |edit: &dyn Fn(&mut Sections)| {
+            unpack(&rebuilt(&archive, |sections| edit(sections))).unwrap_err()
+        };
         assert!(matches!(
-            unpack(b"something else entirely"),
-            Err(UnpackError::NotAnArchive)
+            refused(&|sections| sections.swap(1, 2)),
+            UnpackError::OutOfPlace(Tag::Original)
+        ));
+        assert!(matches!(
+            refused(&|sections| sections.insert(3, sections[2].clone())),
+            UnpackError::OutOfPlace(Tag::Made)
+        ));
+        for tag in &Tag::IN_ORDER[1..] {
+            let error = refused(&|sections| sections.retain(|(found, _)| *found != tag.code()));
+            assert!(
+                matches!(error, UnpackError::Missing(missing) if missing == *tag),
+                "{error}"
+            );
+        }
+        assert!(matches!(
+            refused(&|sections| {
+                sections.remove(0);
+            }),
+            UnpackError::NoWriterFirst
+        ));
+        assert!(matches!(
+            refused(&|sections| sections[2].1.push(0)),
+            UnpackError::Malformed(Tag::Made)
+        ));
+        assert!(matches!(
+            refused(&|sections| {
+                sections[1].1.pop();
+            }),
+            UnpackError::Malformed(Tag::Original)
+        ));
+        assert!(matches!(
+            refused(&|sections| sections[0].1 = b"1.0 0".to_vec()),
+            UnpackError::WrittenBy
+        ));
+    }
+
+    #[test]
+    fn codecs_that_do_not_go_with_the_level_are_refused() {
+        let archive = pack(b"abc", &raw_level()).unwrap().archive;
+        let with_codecs = |codecs: &[KnownCodec]| {
+            unpack(&rebuilt(&archive, |sections| {
+                sections[3].1 = format::write_codecs(codecs)
+            }))
+        };
+        let lzma = |level| format::recorded(level, Method::Lzma);
+        assert_eq!(with_codecs(&lzma(Level::Raw)).unwrap(), b"abc");
+        let entities = lzma(Level::Entities);
+        for (problem, codecs) in [
+            ("no codecs", vec![]),
+            ("no back end", entities[..3].to_vec()),
+            ("no level", entities[1..].to_vec()),
+            ("raw level with a message codec", {
+                let mut codecs = lzma(Level::Raw);
+                codecs.insert(1, entities[1]);
+                codecs
+            }),
+            ("entities without the entity codec", {
+                let mut codecs = entities.clone();
+                codecs.remove(2);
+                codecs
+            }),
+            ("out of order", {
+                let mut codecs = entities.clone();
+                codecs.swap(1, 2);
+                codecs
+            }),
+        ] {
+            assert!(
+                matches!(with_codecs(&codecs), Err(UnpackError::CodecsDoNotFit)),
+                "{problem}"
+            );
+        }
+        let mut twice = lzma(Level::Raw);
+        twice.extend(lzma(Level::Raw));
+        twice.extend(lzma(Level::Raw));
+        assert!(matches!(
+            with_codecs(&twice),
+            Err(UnpackError::Malformed(Tag::Codecs))
+        ));
+    }
+
+    fn with_writer(archive: &[u8], version: &str) -> Vec<u8> {
+        rebuilt(archive, |sections| {
+            sections[0].1 = version.as_bytes().to_vec()
+        })
+    }
+
+    #[test]
+    fn an_archive_from_a_newer_version_asks_for_an_upgrade_only_when_something_is_unknown() {
+        let archive = pack(b"abc", &raw_level()).unwrap().archive;
+        let newer = with_writer(&archive, "999.0.0");
+        assert_eq!(unpack(&newer).unwrap(), b"abc");
+        assert_eq!(inspect(&newer).unwrap().written_by, "999.0.0");
+
+        let mut unknown_container = newer.clone();
+        unknown_container[MAGIC.len()] = 1;
+        let required_section = rebuilt(&newer, |sections| {
+            sections.insert(2, (REQUIRED, Vec::new()))
+        });
+        let unknown_stage = rebuilt(&newer, |sections| sections[3].1.extend([9, 0, 0]));
+        let later_back_end = rebuilt(&newer, |sections| {
+            let last = sections[3].1.len() - 1;
+            sections[3].1[last] = 1;
+        });
+        for (what, newer) in [
+            ("container version 1", unknown_container),
+            ("required section 33", required_section),
+            ("stage 9", unknown_stage),
+            ("back end 0 version 1", later_back_end),
+        ] {
+            let error = unpack(&newer).unwrap_err();
+            assert!(
+                matches!(error, UnpackError::Newer { .. }),
+                "{what}: {error}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!(
+                    "written by remcoder 999.0.0, this is {WRITTEN_BY}: upgrade to read it"
+                )) && message.ends_with(what),
+                "{message}"
+            );
+            let same_version = with_writer(&newer, WRITTEN_BY);
+            let error = unpack(&same_version).unwrap_err();
+            assert!(
+                matches!(error, UnpackError::Unknown(_)) && error.to_string().ends_with(what),
+                "{what}: {error}"
+            );
+        }
+        let required_section_older = with_writer(
+            &rebuilt(&archive, |sections| {
+                sections.insert(2, (REQUIRED, Vec::new()))
+            }),
+            "0.0.0",
+        );
+        assert!(matches!(
+            unpack(&required_section_older),
+            Err(UnpackError::Unknown(Unknown::Section(REQUIRED)))
         ));
     }
 
