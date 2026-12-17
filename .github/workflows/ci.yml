@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 4 * * 1"
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      actions: write
+    uses: xescure/ci/.github/workflows/nix-packages.yml@deab04daee058eadac24d1f58734accaa8509440
+    with:
+      checks: package test clippy fmt smoke
+      lockfiles: Cargo.lock
+      packages: release-x86_64-linux release-aarch64-linux release-x86_64-windows smoke
+      package-tests: >-
+        [{"name": "linux-x86_64", "runs-on": "ubuntu-latest", "run": "sh smoke/smoke.sh --expect smoke/archives.sha256 smoke/made-up-replay.dem release-x86_64-linux/remcoder-x86_64-linux"},
+         {"name": "linux-arm64", "runs-on": "ubuntu-24.04-arm", "run": "sh smoke/smoke.sh --expect smoke/archives.sha256 smoke/made-up-replay.dem release-aarch64-linux/remcoder-aarch64-linux"},
+         {"name": "windows-x86_64", "runs-on": "windows-latest", "run": "sh smoke/smoke.sh --expect smoke/archives.sha256 smoke/made-up-replay.dem release-x86_64-windows/remcoder-x86_64-windows.exe"}]
