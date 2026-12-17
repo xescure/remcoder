@@ -16,12 +16,15 @@ use remcoder::archive::{
 use remcoder::backend::ColumnSize;
 use remcoder::codec::Level;
 use remcoder::columns::{ColumnKey, Layer};
+use remcoder::steam;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const EXTENSION: &str = "remc";
 const REPLAY_EXTENSION: &str = "dem";
 const STANDARD_STREAM: &str = "-";
+const REPLAYS_HELP: &str =
+    "Work on the Deadlock replays folder, found through Steam, instead of naming a folder";
 const STANDARD_STREAMS_NEED_A_COMMAND: &str =
     "- stands for standard input only with pack, unpack, verify and info";
 
@@ -36,9 +39,11 @@ Examples:
   remcoder match.dem                         pack match.dem into match.dem.{EXTENSION}
   remcoder match.dem.{EXTENSION}                    restore match.dem from it
   remcoder replays                           pack each *.dem in replays that has no archive yet
+  remcoder                                   find the game's replays folder, ask, then pack it
   remcoder pack match.dem                    write match.dem.{EXTENSION}, print the size breakdown
   remcoder pack match.dem --profile light    faster, a larger archive
   remcoder pack replays --out-dir archives   pack each *.dem in the folder replays
+  remcoder pack --replays                    pack the replays in the game's replays folder
   remcoder verify archives                   restore each archive in memory and check, write nothing
   remcoder unpack match.dem.{EXTENSION} -o a.dem    restore the replay to a.dem
   remcoder pack - -o - < a.dem > a.{EXTENSION}      pack from standard input to standard output
@@ -50,7 +55,14 @@ Files with no command:
   Each file is looked at. An archive is restored, any other file is packed
   with the balanced profile and checked. The output goes next to the input.
   A folder packs each *.{REPLAY_EXTENSION} in it that has no archive yet; nothing is restored.
+  With no file at all, on a terminal, the Deadlock replays folder is found
+  through Steam and, after asking, packed the same way.
   Nothing else can be set this way: use the commands for that.
+
+The game's replays folder:
+  --replays on pack, unpack, verify and info stands for the Deadlock replays
+  folder. It is found through the Steam libraries listed in
+  steamapps/libraryfolders.vdf, in the library that has Deadlock installed.
 
 Several files and folders:
   pack, unpack, verify and info take one or more files or folders and work
@@ -126,15 +138,15 @@ Examples:
     version,
     about,
     after_help = examples(),
-    args_conflicts_with_subcommands = true,
-    arg_required_else_help = true
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
     #[arg(
         value_name = "FILE",
         help = "Files to restore if they are archives, or else to pack with the balanced profile \
                 and check. Each output goes next to its file. A folder packs each *.dem in it \
-                that has no archive yet"
+                that has no archive yet. With no FILE, on a terminal: find the Deadlock replays \
+                folder through Steam, ask, then pack it like a folder"
     )]
     files: Vec<PathBuf>,
     #[command(subcommand)]
@@ -167,7 +179,7 @@ enum Command {
     )]
     Verify {
         #[arg(
-            required = true,
+            required_unless_present = "replays",
             value_name = "ARCHIVE",
             help = format!(
                 "Archives to check, or folders to check each *.{EXTENSION} in. - reads one \
@@ -175,6 +187,12 @@ enum Command {
             )
         )]
         archives: Vec<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "archives",
+            help = REPLAYS_HELP
+        )]
+        replays: bool,
         #[arg(
             long,
             help = "Print one JSON object per archive, one per line, instead of text"
@@ -190,7 +208,7 @@ enum Command {
     #[command(about = "Show what archives hold without restoring them")]
     Info {
         #[arg(
-            required = true,
+            required_unless_present = "replays",
             value_name = "ARCHIVE",
             help = format!(
                 "Archives to describe, or folders to describe each *.{EXTENSION} in. - reads \
@@ -198,6 +216,12 @@ enum Command {
             )
         )]
         archives: Vec<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "archives",
+            help = REPLAYS_HELP
+        )]
+        replays: bool,
         #[arg(
             long,
             help = "Print one JSON object per archive, one per line, instead of text"
@@ -222,12 +246,18 @@ enum Command {
 #[derive(Args)]
 struct PackArgs {
     #[arg(
-        required = true,
+        required_unless_present = "replays",
         value_name = "FILE",
         help = "Files to pack, or folders to pack each *.dem in. - is standard input, read \
                 whole into memory, not streamed"
     )]
     files: Vec<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "files",
+        help = REPLAYS_HELP
+    )]
+    replays: bool,
     #[arg(
         long,
         value_enum,
@@ -297,7 +327,7 @@ struct PackArgs {
 #[derive(Args)]
 struct UnpackArgs {
     #[arg(
-        required = true,
+        required_unless_present = "replays",
         value_name = "ARCHIVE",
         help = format!(
             "Archives to restore, or folders to restore each *.{EXTENSION} in. - is standard \
@@ -305,6 +335,12 @@ struct UnpackArgs {
         )
     )]
     archives: Vec<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "archives",
+        help = REPLAYS_HELP
+    )]
+    replays: bool,
     #[arg(
         short,
         long,
@@ -426,6 +462,7 @@ enum Outcome {
     Exists,
     Failed,
     Damaged,
+    Usage,
 }
 
 impl Outcome {
@@ -445,6 +482,7 @@ impl Outcome {
             Outcome::Failed => 1,
             Outcome::Damaged => 3,
             Outcome::Exists => 4,
+            Outcome::Usage => 2,
         }
     }
 }
@@ -523,7 +561,11 @@ fn set_threads(threads: Option<usize>) -> Result<()> {
 
 fn run(cli: Cli) -> Result<Outcome> {
     let Some(command) = cli.command else {
-        let outcome = bare(cli.files);
+        let outcome = if cli.files.is_empty() {
+            ask_then_pack_the_replays()
+        } else {
+            bare(cli.files)
+        };
         wait_for_enter_if_the_console_window_is_our_own();
         return outcome;
     };
@@ -532,17 +574,22 @@ fn run(cli: Cli) -> Result<Outcome> {
         Command::Unpack(arguments) => unpack(arguments),
         Command::Verify {
             archives,
+            replays,
             json,
             threads,
         } => {
             refuse_standard_input_misused(&archives);
             set_threads(threads)?;
-            let items = items(archives, EXTENSION)?;
+            let items = items(with_the_replays_folder(archives, replays)?, EXTENSION)?;
             Batch::to_standard_output(json).each(&items, |item| verify_one(&item.input))
         }
-        Command::Info { archives, json } => {
+        Command::Info {
+            archives,
+            replays,
+            json,
+        } => {
             refuse_standard_input_misused(&archives);
-            let items = items(archives, EXTENSION)?;
+            let items = items(with_the_replays_folder(archives, replays)?, EXTENSION)?;
             Batch::to_standard_output(json).each(&items, |item| info_one(&item.input))
         }
         Command::Completions { shell } => {
@@ -576,6 +623,7 @@ fn run(cli: Cli) -> Result<Outcome> {
 fn pack(arguments: PackArgs) -> Result<Outcome> {
     let PackArgs {
         files,
+        replays,
         profile,
         no_verify,
         remove_original,
@@ -585,7 +633,7 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         json,
         threads,
     } = arguments;
-    refuse_output_with_several_files_or_a_folder(&files, output.as_deref(), "archive");
+    refuse_output_with_several_files_or_a_folder(&files, replays, output.as_deref(), "archive");
     let reads_standard_input = refuse_standard_input_misused(&files);
     let report_to = refuse_standard_output_misused(
         reads_standard_input,
@@ -614,7 +662,7 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         verify: !no_verify,
         ..PackOptions::default()
     };
-    let items = items(files, REPLAY_EXTENSION)?;
+    let items = items(with_the_replays_folder(files, replays)?, REPLAY_EXTENSION)?;
     let batch = Batch {
         json,
         report_to,
@@ -629,13 +677,14 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
 fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
     let UnpackArgs {
         archives,
+        replays,
         output,
         out_dir,
         remove_archive,
         json,
         threads,
     } = arguments;
-    refuse_output_with_several_files_or_a_folder(&archives, output.as_deref(), "file");
+    refuse_output_with_several_files_or_a_folder(&archives, replays, output.as_deref(), "file");
     let reads_standard_input = refuse_standard_input_misused(&archives);
     let report_to = refuse_standard_output_misused(
         reads_standard_input,
@@ -651,7 +700,7 @@ fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
         output.as_deref(),
     );
     set_threads(threads)?;
-    let items = items(archives, EXTENSION)?;
+    let items = items(with_the_replays_folder(archives, replays)?, EXTENSION)?;
     let batch = Batch {
         json,
         report_to,
@@ -767,6 +816,7 @@ fn with_hidden_arguments_removed(cli: clap::Command) -> clap::Command {
 
 fn refuse_output_with_several_files_or_a_folder(
     inputs: &[PathBuf],
+    replays: bool,
     output: Option<&Path>,
     what: &str,
 ) {
@@ -778,7 +828,7 @@ fn refuse_output_with_several_files_or_a_folder(
             "--output names one {what}; use --out-dir with several files"
         ));
     }
-    if inputs.iter().any(|input| input.is_dir()) {
+    if replays || inputs.iter().any(|input| input.is_dir()) {
         usage_error(&format!(
             "--output names one {what}; use --out-dir with a folder"
         ));
@@ -828,13 +878,100 @@ fn files_in_folder(folder: &Path, extension: &str) -> Result<Vec<Item>> {
         .collect())
 }
 
+fn with_the_replays_folder(files: Vec<PathBuf>, replays: bool) -> Result<Vec<PathBuf>> {
+    if !replays {
+        return Ok(files);
+    }
+    let folder = steam::deadlock_replays(&this_environment(), &steam::OnDisk)?;
+    eprintln!("Deadlock replays: {}", folder.display());
+    Ok(vec![folder])
+}
+
+#[cfg(not(windows))]
+fn this_environment() -> steam::Environment {
+    steam::Environment::Unix {
+        home: std::env::home_dir(),
+    }
+}
+
+#[cfg(windows)]
+fn this_environment() -> steam::Environment {
+    steam::Environment::Windows {
+        steam_path_in_registry: steam_path_in_registry(),
+    }
+}
+
+#[cfg(windows)]
+fn steam_path_in_registry() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, value) = (wide(r"Software\Valve\Steam"), wide("SteamPath"));
+    let mut path = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&path) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            path.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    let length = path.iter().position(|&unit| unit == 0)?;
+    (status == ERROR_SUCCESS && length > 0)
+        .then(|| PathBuf::from(OsString::from_wide(&path[..length])))
+}
+
+fn ask_then_pack_the_replays() -> Result<Outcome> {
+    if !io::stdin().is_terminal() {
+        eprint!("{}", Cli::command().render_help());
+        return Ok(Outcome::Usage);
+    }
+    let folder = with_the_replays_folder(Vec::new(), true)?;
+    let items = items(folder, REPLAY_EXTENSION)?;
+    let waiting = items.iter().filter(|item| has_no_archive_yet(item)).count();
+    if waiting == 0 {
+        eprintln!("Every replay there has an archive already.");
+        return Ok(Outcome::Done);
+    }
+    eprint!(
+        "{waiting} of {} replays have no archive yet. Pack them next to the originals? [y/N] ",
+        items.len()
+    );
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .context("reading the answer")?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        eprintln!("Nothing was packed.");
+        return Ok(Outcome::Done);
+    }
+    bare_items(&items)
+}
+
+fn has_no_archive_yet(item: &Item) -> bool {
+    match &item.input {
+        Input::File(file) => {
+            beside_or_in(file, None, with_extension).is_ok_and(|archive| !archive.exists())
+        }
+        Input::StandardInput => false,
+    }
+}
+
 fn bare(files: Vec<PathBuf>) -> Result<Outcome> {
     if files.iter().any(|file| is_standard_stream(file)) {
         usage_error(STANDARD_STREAMS_NEED_A_COMMAND);
     }
+    bare_items(&items(files, REPLAY_EXTENSION)?)
+}
+
+fn bare_items(items: &[Item]) -> Result<Outcome> {
     let options = PackOptions::default();
-    let items = items(files, REPLAY_EXTENSION)?;
-    Batch::to_standard_output(false).each(&items, |item| {
+    Batch::to_standard_output(false).each(items, |item| {
         let Input::File(file) = &item.input else {
             bail!(STANDARD_STREAMS_NEED_A_COMMAND);
         };

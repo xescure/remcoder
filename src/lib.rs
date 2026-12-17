@@ -8,4 +8,5 @@ pub mod entity;
 pub mod messages;
 pub mod pb;
 pub mod snappy;
+pub mod steam;
 pub mod varint;

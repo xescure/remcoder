@@ -335,7 +335,15 @@ fn command_line_documents_itself() {
     for shell in ["bash", "zsh", "fish"] {
         documents.push(run(&["completions", shell]).stdout);
     }
-    let documented_everywhere = ["profile", "no-verify", "light", "balanced", "max"];
+    let documented_everywhere = [
+        "profile",
+        "no-verify",
+        "light",
+        "balanced",
+        "max",
+        "remove-original",
+        "replays",
+    ];
     let hidden_debugging_option = "--level";
     let hidden_debugging_option_as_fish_names_it = "-l level";
     for document in &documents {
@@ -348,6 +356,13 @@ fn command_line_documents_itself() {
                 && !plain.contains(hidden_debugging_option_as_fish_names_it),
             "{plain}"
         );
+    }
+    let unpack_page = fs::read_to_string(dir.join("pages/remcoder-unpack.1")).unwrap();
+    let mut unpack_documents = vec![unpack_page, run(&["unpack", "--help"]).stdout];
+    unpack_documents.extend(documents.into_iter().skip(2));
+    for document in &unpack_documents {
+        let plain = with_roff_hyphens_unescaped(document);
+        assert!(plain.contains("remove-archive"), "{plain}");
     }
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -989,6 +1004,99 @@ fn an_input_that_cannot_be_removed_is_kept_with_a_warning_and_exit_1() {
         eprintln!("skipped: permissions do not hold for this user");
     }
     fs::set_permissions(path("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn run_at_home(home: &str, args: &[&str]) -> Ran {
+    let out = Command::new(env!("CARGO_BIN_EXE_remcoder"))
+        .args(args)
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    Ran {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_replays_flag_finds_the_game_folder_through_steam() {
+    let (replay, _) = made_up_replay();
+    let (dir, path) = scratch("cli-steam");
+    let steam = dir.join("home/.local/share/Steam");
+    let library = dir.join("games");
+    let replays = library.join("steamapps/common/Deadlock/game/citadel/replays");
+    fs::create_dir_all(steam.join("steamapps")).unwrap();
+    fs::create_dir_all(&replays).unwrap();
+    let vdf = format!(
+        "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+        steam.display(),
+        library.display()
+    );
+    fs::write(steam.join("steamapps/libraryfolders.vdf"), vdf).unwrap();
+    fs::write(library.join("steamapps/appmanifest_1422450.acf"), "").unwrap();
+    fs::write(replays.join("match.dem"), &replay).unwrap();
+    fs::write(replays.join("next.dem.partial"), &replay).unwrap();
+    let home = path("home");
+    let found = format!("Deadlock replays: {}\n", replays.display());
+
+    let ran = run_at_home(&home, &["pack", "--replays", "--level", "raw"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stderr.starts_with(&found), "{}", ran.stderr);
+    assert!(replays.join("match.dem.remc").is_file());
+    let again = run_at_home(&home, &["pack", "--replays"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert!(again.stdout.starts_with("skipped "), "{}", again.stdout);
+    for command in ["verify", "info", "unpack"] {
+        let ran = run_at_home(&home, &[command, "--replays", "--json"]);
+        assert_eq!(ran.code, 0, "{command}: {}", ran.stderr);
+        assert_eq!(
+            json_lines(&ran.stdout).len(),
+            1,
+            "{command}: {}",
+            ran.stdout
+        );
+    }
+    let named_too = run_at_home(&home, &["verify", "--replays", &path("games")]);
+    assert_eq!(named_too.code, USAGE_ERROR, "{}", named_too.stderr);
+    let one_output = run_at_home(&home, &["pack", "--replays", "-o", &path("x.remc")]);
+    assert_eq!(one_output.code, USAGE_ERROR, "{}", one_output.stderr);
+    assert!(!found.is_empty() && !dir.join("x.remc").exists());
+
+    fs::create_dir(path("empty")).unwrap();
+    let not_found = run_at_home(&path("empty"), &["verify", "--replays"]);
+    assert_eq!(not_found.code, FAILED, "{}", not_found.stderr);
+    assert!(
+        not_found
+            .stderr
+            .contains("the Deadlock replays folder was not found. Looked for:"),
+        "{}",
+        not_found.stderr
+    );
+    for steam_folder in [
+        ".local/share/Steam",
+        ".steam/steam",
+        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ] {
+        let vdf = format!(
+            "{}/{steam_folder}/steamapps/libraryfolders.vdf",
+            path("empty")
+        );
+        assert!(
+            not_found.stderr.contains(&vdf),
+            "{vdf} in {}",
+            not_found.stderr
+        );
+    }
+    let no_arguments_off_a_terminal = run_at_home(&home, &[]);
+    assert_eq!(no_arguments_off_a_terminal.code, USAGE_ERROR);
+    assert!(no_arguments_off_a_terminal.stderr.contains("Usage"));
+    assert_eq!(
+        listing(&replays),
+        ["match.dem", "match.dem.remc", "next.dem.partial"]
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 
