@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::error::ErrorKind;
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use remcoder::archive::{
     self, Info, LevelError, MAGIC, PackOptions, Packed, Profile, Report, UnpackError, column_name,
@@ -21,6 +21,9 @@ use sha2::{Digest, Sha256};
 
 const EXTENSION: &str = "remc";
 const REPLAY_EXTENSION: &str = "dem";
+const STANDARD_STREAM: &str = "-";
+const STANDARD_STREAMS_NEED_A_COMMAND: &str =
+    "- stands for standard input only with pack, unpack, verify and info";
 
 const EXPERIMENTAL: &str = "\
 The archive format is experimental: an archive can only be read by the build
@@ -38,6 +41,7 @@ Examples:
   remcoder pack replays --out-dir archives   pack each *.dem in the folder replays
   remcoder verify archives                   restore each archive in memory and check, write nothing
   remcoder unpack match.dem.{EXTENSION} -o a.dem    restore the replay to a.dem
+  remcoder pack - -o - < a.dem > a.{EXTENSION}      pack from standard input to standard output
   remcoder info match.dem.{EXTENSION}               what the archive holds, without restoring it
   remcoder completions fish                  shell completions on standard output
   remcoder man                               the manual page on standard output
@@ -58,6 +62,12 @@ Several files and folders:
   *.{REPLAY_EXTENSION}.partial, are left alone. A file from a folder whose output exists
   already is skipped, so a second run only does the new files. A file named
   on the command line whose output exists is refused with exit code 4.
+
+Standard input and output:
+  For pack and unpack, - as FILE reads standard input and -o - writes standard
+  output; - without -o also writes standard output. verify and info read an
+  archive from -. The input is read whole into memory, not streamed. When the
+  data goes to standard output, the report goes to standard error.
 
 Exit codes:
   0  done
@@ -80,6 +90,7 @@ Examples:
   remcoder pack *.dem --out-dir archives    write archives/<name>.dem.{EXTENSION} for each
   remcoder pack replays                     pack each *.dem in the folder replays
   remcoder pack match.dem --json --threads 2
+  remcoder pack - -o - < match.dem > match.dem.{EXTENSION}
 
 {EXPERIMENTAL}
 The tool never deletes or changes the original."
@@ -92,7 +103,8 @@ fn unpack_examples() -> String {
 Examples:
   remcoder unpack match.dem.{EXTENSION} -o restored.dem
   remcoder unpack archives --out-dir restored
-  remcoder unpack match.dem.{EXTENSION} --json"
+  remcoder unpack match.dem.{EXTENSION} --json
+  remcoder unpack - -o - < match.dem.{EXTENSION} > match.dem"
     )
 }
 
@@ -138,113 +150,12 @@ enum Command {
                       the tool never deletes or changes it. The archive format is experimental.",
         after_help = pack_examples()
     )]
-    Pack {
-        #[arg(
-            required = true,
-            value_name = "FILE",
-            help = "Files to pack, or folders to pack each *.dem in"
-        )]
-        files: Vec<PathBuf>,
-        #[arg(
-            long,
-            value_enum,
-            default_value_t = ProfileArg::Balanced,
-            help = "How hard to compress. Each profile restores to the same file"
-        )]
-        profile: ProfileArg,
-        #[arg(
-            long,
-            help = "Do not restore and compare the archive before writing it. Faster, but nothing \
-                    has checked the archive: it is marked as not verified, and `remcoder verify` \
-                    should be run on it before it is trusted"
-        )]
-        no_verify: bool,
-        #[arg(
-            short,
-            long,
-            conflicts_with = "out_dir",
-            help = format!(
-                "Archive to write [default: <FILE>.{EXTENSION}]. Only with a single FILE, not a \
-                 folder. Never overwritten"
-            )
-        )]
-        output: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "DIR",
-            help = format!(
-                "Directory to write the archives into, as <name of FILE>.{EXTENSION}. \
-                 Created if missing"
-            )
-        )]
-        out_dir: Option<PathBuf>,
-        #[arg(
-            long,
-            value_enum,
-            default_value_t = LevelArg::Entities,
-            hide = true,
-            help = "How much of the replay's structure to use. If an archive at this level does \
-                    not restore exactly, the next lower level is used and the breakdown says so. \
-                    A knob for debugging, left out of the help"
-        )]
-        level: LevelArg,
-        #[arg(
-            long,
-            help = "Print one JSON object per file, one per line, instead of text"
-        )]
-        json: bool,
-        #[arg(
-            long,
-            value_name = "N",
-            help = "Worker threads [default: one per CPU]. The archive is the same at any number. \
-                    Packing a large replay with profile max takes up to 0.7 GB of memory per \
-                    thread that is compressing"
-        )]
-        threads: Option<usize>,
-    },
+    Pack(PackArgs),
     #[command(
         about = "Restore the original files and check their size and SHA-256",
         after_help = unpack_examples()
     )]
-    Unpack {
-        #[arg(
-            required = true,
-            value_name = "ARCHIVE",
-            help = format!("Archives to restore, or folders to restore each *.{EXTENSION} in")
-        )]
-        archives: Vec<PathBuf>,
-        #[arg(
-            short,
-            long,
-            conflicts_with = "out_dir",
-            help = format!(
-                "File to write [default: <ARCHIVE> without \".{EXTENSION}\"]. Only with a \
-                 single ARCHIVE, not a folder. Never overwritten"
-            )
-        )]
-        output: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "DIR",
-            help = format!(
-                "Directory to write the restored files into, under the archive's name \
-                 without \".{EXTENSION}\". Created if missing"
-            )
-        )]
-        out_dir: Option<PathBuf>,
-        #[arg(
-            long,
-            help = "Print one JSON object per archive, one per line, instead of text"
-        )]
-        json: bool,
-        #[arg(
-            long,
-            value_name = "N",
-            help = "Worker threads for restoring [default: one per CPU]. The restored file is the \
-                    same at any number"
-        )]
-        threads: Option<usize>,
-    },
+    Unpack(UnpackArgs),
     #[command(
         about = "Restore archives in memory and check size and SHA-256; write nothing",
         after_help = verify_examples()
@@ -253,7 +164,10 @@ enum Command {
         #[arg(
             required = true,
             value_name = "ARCHIVE",
-            help = format!("Archives to check, or folders to check each *.{EXTENSION} in")
+            help = format!(
+                "Archives to check, or folders to check each *.{EXTENSION} in. - reads one \
+                 from standard input"
+            )
         )]
         archives: Vec<PathBuf>,
         #[arg(
@@ -273,7 +187,10 @@ enum Command {
         #[arg(
             required = true,
             value_name = "ARCHIVE",
-            help = format!("Archives to describe, or folders to describe each *.{EXTENSION} in")
+            help = format!(
+                "Archives to describe, or folders to describe each *.{EXTENSION} in. - reads \
+                 one from standard input"
+            )
         )]
         archives: Vec<PathBuf>,
         #[arg(
@@ -295,6 +212,118 @@ enum Command {
         #[arg(help = "Directory to write remcoder.1 and a page per command into")]
         dir: Option<PathBuf>,
     },
+}
+
+#[derive(Args)]
+struct PackArgs {
+    #[arg(
+        required = true,
+        value_name = "FILE",
+        help = "Files to pack, or folders to pack each *.dem in. - is standard input, read \
+            whole into memory, not streamed"
+    )]
+    files: Vec<PathBuf>,
+    #[arg(
+    long,
+    value_enum,
+    default_value_t = ProfileArg::Balanced,
+    help = "How hard to compress. Each profile restores to the same file"
+    )]
+    profile: ProfileArg,
+    #[arg(
+        long,
+        help = "Do not restore and compare the archive before writing it. Faster, but nothing \
+            has checked the archive: it is marked as not verified, and `remcoder verify` \
+            should be run on it before it is trusted"
+    )]
+    no_verify: bool,
+    #[arg(
+    short,
+    long,
+    conflicts_with = "out_dir",
+    help = format!(
+        "Archive to write [default: <FILE>.{EXTENSION}, or standard output for -]; - writes \
+         standard output. Only with a single FILE, not a folder. Never overwritten"
+    )
+    )]
+    output: Option<PathBuf>,
+    #[arg(
+    long,
+    value_name = "DIR",
+    help = format!(
+        "Directory to write the archives into, as <name of FILE>.{EXTENSION}. \
+         Created if missing"
+    )
+    )]
+    out_dir: Option<PathBuf>,
+    #[arg(
+    long,
+    value_enum,
+    default_value_t = LevelArg::Entities,
+    hide = true,
+    help = "How much of the replay's structure to use. If an archive at this level does \
+            not restore exactly, the next lower level is used and the breakdown says so. \
+            A knob for debugging, left out of the help"
+    )]
+    level: LevelArg,
+    #[arg(
+        long,
+        help = "Print one JSON object per file, one per line, instead of text"
+    )]
+    json: bool,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Worker threads [default: one per CPU]. The archive is the same at any number. \
+            Packing a large replay with profile max takes up to 0.7 GB of memory per \
+            thread that is compressing"
+    )]
+    threads: Option<usize>,
+}
+
+#[derive(Args)]
+struct UnpackArgs {
+    #[arg(
+    required = true,
+    value_name = "ARCHIVE",
+    help = format!(
+        "Archives to restore, or folders to restore each *.{EXTENSION} in. - is standard \
+         input, read whole into memory, not streamed"
+    )
+    )]
+    archives: Vec<PathBuf>,
+    #[arg(
+    short,
+    long,
+    conflicts_with = "out_dir",
+    help = format!(
+        "File to write [default: <ARCHIVE> without \".{EXTENSION}\", or standard output \
+         for -]; - writes standard output. Only with a single ARCHIVE, not a folder. Never \
+         overwritten"
+    )
+    )]
+    output: Option<PathBuf>,
+    #[arg(
+    long,
+    value_name = "DIR",
+    help = format!(
+        "Directory to write the restored files into, under the archive's name \
+         without \".{EXTENSION}\". Created if missing"
+    )
+    )]
+    out_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Print one JSON object per archive, one per line, instead of text"
+    )]
+    json: bool,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Worker threads for restoring [default: one per CPU]. The restored file is the \
+            same at any number"
+    )]
+    threads: Option<usize>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -377,9 +406,25 @@ struct Done {
     json: Value,
 }
 
+enum Input {
+    File(PathBuf),
+    StandardInput,
+}
+
+enum Target {
+    File(PathBuf),
+    StandardOutput,
+}
+
 struct Item {
-    path: PathBuf,
+    input: Input,
     in_folder: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Out,
+    Err,
 }
 
 #[derive(Default)]
@@ -393,6 +438,7 @@ struct Tally {
 
 struct Batch {
     json: bool,
+    report_to: Stream,
 }
 
 fn main() -> ExitCode {
@@ -429,63 +475,22 @@ fn run(cli: Cli) -> Result<Outcome> {
         return outcome;
     };
     match command {
-        Command::Pack {
-            files,
-            profile,
-            no_verify,
-            output,
-            out_dir,
-            level,
-            json,
-            threads,
-        } => {
-            refuse_output_with_several_files_or_a_folder(&files, output.as_deref(), "archive");
-            set_threads(threads)?;
-            let options = PackOptions {
-                level: level.into(),
-                profile: profile.into(),
-                verify: !no_verify,
-                ..PackOptions::default()
-            };
-            let items = items(files, REPLAY_EXTENSION)?;
-            Batch { json }.each(&items, |item| {
-                let target = match (&output, &out_dir) {
-                    (Some(output), _) => output.clone(),
-                    (None, dir) => beside_or_in(&item.path, dir.as_deref(), with_extension)?,
-                };
-                pack_one(&item.path, &target, &options)
-            })
-        }
-        Command::Unpack {
-            archives,
-            output,
-            out_dir,
-            json,
-            threads,
-        } => {
-            refuse_output_with_several_files_or_a_folder(&archives, output.as_deref(), "file");
-            set_threads(threads)?;
-            let items = items(archives, EXTENSION)?;
-            Batch { json }.each(&items, |item| {
-                let target = match (&output, &out_dir) {
-                    (Some(output), _) => output.clone(),
-                    (None, dir) => beside_or_in(&item.path, dir.as_deref(), without_extension)?,
-                };
-                unpack_one(&item.path, &target)
-            })
-        }
+        Command::Pack(arguments) => pack(arguments),
+        Command::Unpack(arguments) => unpack(arguments),
         Command::Verify {
             archives,
             json,
             threads,
         } => {
+            refuse_standard_input_misused(&archives);
             set_threads(threads)?;
             let items = items(archives, EXTENSION)?;
-            Batch { json }.each(&items, |item| verify_one(&item.path))
+            Batch::to_standard_output(json).each(&items, |item| verify_one(&item.input))
         }
         Command::Info { archives, json } => {
+            refuse_standard_input_misused(&archives);
             let items = items(archives, EXTENSION)?;
-            Batch { json }.each(&items, |item| info_one(&item.path))
+            Batch::to_standard_output(json).each(&items, |item| info_one(&item.input))
         }
         Command::Completions { shell } => {
             let mut completions = Vec::new();
@@ -513,6 +518,135 @@ fn run(cli: Cli) -> Result<Outcome> {
             Ok(Outcome::Done)
         }
     }
+}
+
+fn pack(arguments: PackArgs) -> Result<Outcome> {
+    let PackArgs {
+        files,
+        profile,
+        no_verify,
+        output,
+        out_dir,
+        level,
+        json,
+        threads,
+    } = arguments;
+    refuse_output_with_several_files_or_a_folder(&files, output.as_deref(), "archive");
+    let reads_standard_input = refuse_standard_input_misused(&files);
+    let report_to = refuse_standard_output_misused(
+        reads_standard_input,
+        output.as_deref(),
+        out_dir.as_deref(),
+        json,
+        "an archive",
+    );
+    set_threads(threads)?;
+    let options = PackOptions {
+        level: level.into(),
+        profile: profile.into(),
+        verify: !no_verify,
+        ..PackOptions::default()
+    };
+    let items = items(files, REPLAY_EXTENSION)?;
+    Batch { json, report_to }.each(&items, |item| {
+        let target = target(item, output.as_deref(), out_dir.as_deref(), with_extension)?;
+        pack_one(&item.input, &target, &options)
+    })
+}
+
+fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
+    let UnpackArgs {
+        archives,
+        output,
+        out_dir,
+        json,
+        threads,
+    } = arguments;
+    refuse_output_with_several_files_or_a_folder(&archives, output.as_deref(), "file");
+    let reads_standard_input = refuse_standard_input_misused(&archives);
+    let report_to = refuse_standard_output_misused(
+        reads_standard_input,
+        output.as_deref(),
+        out_dir.as_deref(),
+        json,
+        "a replay",
+    );
+    set_threads(threads)?;
+    let items = items(archives, EXTENSION)?;
+    Batch { json, report_to }.each(&items, |item| {
+        let target = target(
+            item,
+            output.as_deref(),
+            out_dir.as_deref(),
+            without_extension,
+        )?;
+        unpack_one(&item.input, &target)
+    })
+}
+
+fn target(
+    item: &Item,
+    output: Option<&Path>,
+    out_dir: Option<&Path>,
+    rename: impl FnOnce(&std::ffi::OsStr) -> Result<OsString>,
+) -> Result<Target> {
+    Ok(match (output, &item.input) {
+        (Some(output), _) if is_standard_stream(output) => Target::StandardOutput,
+        (Some(output), _) => Target::File(output.to_path_buf()),
+        (None, Input::StandardInput) => Target::StandardOutput,
+        (None, Input::File(file)) => Target::File(beside_or_in(file, out_dir, rename)?),
+    })
+}
+
+fn is_standard_stream(path: &Path) -> bool {
+    path == Path::new(STANDARD_STREAM)
+}
+
+fn refuse_standard_input_misused(inputs: &[PathBuf]) -> bool {
+    let dashes = inputs
+        .iter()
+        .filter(|input| is_standard_stream(input))
+        .count();
+    if dashes == 0 {
+        return false;
+    }
+    if dashes > 1 {
+        usage_error("- stands for standard input and can be given only once");
+    }
+    if inputs.iter().any(|input| input.is_dir()) {
+        usage_error("- cannot be given together with a folder");
+    }
+    if io::stdin().is_terminal() {
+        usage_error("- reads standard input, which is a terminal; redirect a file into it");
+    }
+    true
+}
+
+fn refuse_standard_output_misused(
+    reads_standard_input: bool,
+    output: Option<&Path>,
+    out_dir: Option<&Path>,
+    json: bool,
+    data: &str,
+) -> Stream {
+    if reads_standard_input && out_dir.is_some() {
+        usage_error("standard input has no name to write it under in --out-dir; use -o");
+    }
+    let writes_standard_output = output.map_or(reads_standard_input, is_standard_stream);
+    if !writes_standard_output {
+        return Stream::Out;
+    }
+    if json {
+        usage_error(&format!(
+            "--json cannot share standard output with {data}; write it to a file with -o"
+        ));
+    }
+    if io::stdout().is_terminal() {
+        usage_error(&format!(
+            "refusing to write {data} to a terminal; redirect standard output or use -o"
+        ));
+    }
+    Stream::Err
 }
 
 fn with_hidden_arguments_removed(cli: clap::Command) -> clap::Command {
@@ -560,9 +694,14 @@ fn items(arguments: Vec<PathBuf>, extension: &str) -> Result<Vec<Item>> {
         .map(|argument| {
             if argument.is_dir() {
                 files_in_folder(&argument, extension)
+            } else if is_standard_stream(&argument) {
+                Ok(vec![Item {
+                    input: Input::StandardInput,
+                    in_folder: false,
+                }])
             } else {
                 Ok(vec![Item {
-                    path: argument,
+                    input: Input::File(argument),
                     in_folder: false,
                 }])
             }
@@ -586,21 +725,28 @@ fn files_in_folder(folder: &Path, extension: &str) -> Result<Vec<Item>> {
     Ok(paths
         .into_iter()
         .map(|path| Item {
-            path,
+            input: Input::File(path),
             in_folder: true,
         })
         .collect())
 }
 
 fn bare(files: Vec<PathBuf>) -> Result<Outcome> {
+    if files.iter().any(|file| is_standard_stream(file)) {
+        usage_error(STANDARD_STREAMS_NEED_A_COMMAND);
+    }
     let options = PackOptions::default();
     let items = items(files, REPLAY_EXTENSION)?;
-    Batch { json: false }.each(&items, |item| {
-        let file = item.path.as_path();
+    Batch::to_standard_output(false).each(&items, |item| {
+        let Input::File(file) = &item.input else {
+            bail!(STANDARD_STREAMS_NEED_A_COMMAND);
+        };
         if !item.in_folder && is_archive(file)? {
-            unpack_one(file, &beside_or_in(file, None, without_extension)?)
+            let target = Target::File(beside_or_in(file, None, without_extension)?);
+            unpack_one(&item.input, &target)
         } else {
-            pack_one(file, &beside_or_in(file, None, with_extension)?, &options)
+            let target = Target::File(beside_or_in(file, None, with_extension)?);
+            pack_one(&item.input, &target, &options)
         }
     })
 }
@@ -634,15 +780,101 @@ enum Printed {
 }
 
 fn print(bytes: &[u8]) -> Result<Printed> {
-    let mut stdout = io::stdout().lock();
-    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+    print_to(Stream::Out, bytes)
+}
+
+fn print_to(stream: Stream, bytes: &[u8]) -> Result<Printed> {
+    let (written, name) = match stream {
+        Stream::Out => (
+            write_all_and_flush(io::stdout().lock(), bytes),
+            "standard output",
+        ),
+        Stream::Err => (
+            write_all_and_flush(io::stderr().lock(), bytes),
+            "standard error",
+        ),
+    };
+    match written {
         Ok(()) => Ok(Printed::Yes),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(Printed::ReaderGone),
-        Err(error) => Err(error).context("writing to standard output"),
+        Err(error) => Err(error).with_context(|| format!("writing to {name}")),
+    }
+}
+
+fn write_all_and_flush(mut sink: impl Write, bytes: &[u8]) -> io::Result<()> {
+    sink.write_all(bytes).and_then(|()| sink.flush())
+}
+
+impl Input {
+    fn name(&self) -> String {
+        match self {
+            Input::File(path) => path.display().to_string(),
+            Input::StandardInput => "standard input".to_owned(),
+        }
+    }
+
+    fn json_name(&self) -> String {
+        match self {
+            Input::File(path) => path.display().to_string(),
+            Input::StandardInput => STANDARD_STREAM.to_owned(),
+        }
+    }
+
+    fn read(&self) -> Result<Vec<u8>> {
+        match self {
+            Input::File(path) => read(path),
+            Input::StandardInput => {
+                let mut bytes = Vec::new();
+                io::stdin()
+                    .lock()
+                    .read_to_end(&mut bytes)
+                    .context("reading standard input")?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+impl Target {
+    fn name(&self) -> String {
+        match self {
+            Target::File(path) => path.display().to_string(),
+            Target::StandardOutput => "standard output".to_owned(),
+        }
+    }
+
+    fn json_name(&self) -> String {
+        match self {
+            Target::File(path) => path.display().to_string(),
+            Target::StandardOutput => STANDARD_STREAM.to_owned(),
+        }
+    }
+
+    fn refuse_existing_before_the_work_starts(&self) -> Result<()> {
+        match self {
+            Target::File(path) => refuse_existing_before_the_work_starts(path),
+            Target::StandardOutput => Ok(()),
+        }
+    }
+
+    fn write(&self, data: &[u8]) -> Result<()> {
+        match self {
+            Target::File(path) => write_new(path, data),
+            Target::StandardOutput => {
+                write_all_and_flush(io::stdout().lock(), data).context("writing to standard output")
+            }
+        }
     }
 }
 
 impl Batch {
+    fn to_standard_output(json: bool) -> Batch {
+        Batch {
+            json,
+            report_to: Stream::Out,
+        }
+    }
+
     fn each(
         &self,
         items: &[Item],
@@ -655,7 +887,7 @@ impl Batch {
             let result = work_on_one_file_failing_alone(item);
             let (report, outcome) = self.report(item, result, several_files, &mut tally);
             worst = worst.max(outcome);
-            if let Printed::ReaderGone = print(report.as_bytes())? {
+            if let Printed::ReaderGone = print_to(self.report_to, report.as_bytes())? {
                 return Ok(worst);
             }
         }
@@ -672,7 +904,7 @@ impl Batch {
         several_files: bool,
         tally: &mut Tally,
     ) -> (String, Outcome) {
-        let input = item.path.display();
+        let input = item.input.name();
         match result {
             Ok(done) => {
                 tally.done += 1;
@@ -692,7 +924,7 @@ impl Batch {
                     tally.skipped += 1;
                     let report = if self.json {
                         let skipped = json!({
-                            "input": input.to_string(),
+                            "input": item.input.json_name(),
                             "ok": true,
                             "skipped": true,
                             "output": output.display().to_string(),
@@ -709,7 +941,7 @@ impl Batch {
                     eprintln!("error: {error:#}");
                     let report = if self.json {
                         let failure = json!({
-                            "input": input.to_string(),
+                            "input": item.input.json_name(),
                             "ok": false,
                             "error": format!("{error:#}"),
                             "exit_code": outcome.code(),
@@ -737,11 +969,12 @@ impl Batch {
              wrote {written} bytes"
         );
         let json_lines_stay_alone_on_standard_output = self.json;
-        if json_lines_stay_alone_on_standard_output {
-            eprintln!("{summary}");
+        let summary_to = if json_lines_stay_alone_on_standard_output {
+            Stream::Err
         } else {
-            print(format!("{summary}\n").as_bytes())?;
-        }
+            self.report_to
+        };
+        print_to(summary_to, format!("{summary}\n").as_bytes())?;
         Ok(())
     }
 }
@@ -782,28 +1015,29 @@ fn without_extension(name: &std::ffi::OsStr) -> Result<OsString> {
     }
 }
 
-fn pack_one(file: &Path, output: &Path, options: &PackOptions<'_>) -> Result<Done> {
-    refuse_existing_before_the_work_starts(output)?;
-    let input = read(file)?;
-    let Packed { archive, report } = with_spinner_on_terminal(
-        format!("packing {} ({} bytes)", file.display(), input.len()),
-        || archive::pack(&input, options),
-    )
-    .with_context(|| format!("packing {}", file.display()))?;
-    write_new(output, &archive)?;
+fn pack_one(input: &Input, target: &Target, options: &PackOptions<'_>) -> Result<Done> {
+    target.refuse_existing_before_the_work_starts()?;
+    let bytes = input.read()?;
+    let name = input.name();
+    let Packed { archive, report } =
+        with_spinner_on_terminal(format!("packing {name} ({} bytes)", bytes.len()), || {
+            archive::pack(&bytes, options)
+        })
+        .with_context(|| format!("packing {name}"))?;
+    target.write(&archive)?;
     warn_on_standard_error_of_levels_that_failed(&report);
     Ok(Done {
-        read: input.len() as u64,
+        read: bytes.len() as u64,
         written: archive.len() as u64,
-        text: format!("{report}\nwrote {}\n", output.display()),
-        json: pack_json(file, output, &report),
+        text: format!("{report}\nwrote {}\n", target.name()),
+        json: pack_json(input, target, &report),
     })
 }
 
-fn unpack_one(archive: &Path, output: &Path) -> Result<Done> {
-    refuse_existing_before_the_work_starts(output)?;
-    let (read, file) = restore(archive)?;
-    write_new(output, &file)?;
+fn unpack_one(input: &Input, target: &Target) -> Result<Done> {
+    target.refuse_existing_before_the_work_starts()?;
+    let (read, file) = restore(input)?;
+    target.write(&file)?;
     let sha = hex(&Sha256::digest(&file));
     Ok(Done {
         read,
@@ -811,27 +1045,27 @@ fn unpack_one(archive: &Path, output: &Path) -> Result<Done> {
         text: format!(
             "restored {} bytes  sha256 {sha}\nwrote {}\n",
             file.len(),
-            output.display()
+            target.name()
         ),
         json: json!({
-            "input": archive.display().to_string(),
+            "input": input.json_name(),
             "ok": true,
-            "output": output.display().to_string(),
+            "output": target.json_name(),
             "restored_bytes": file.len(),
             "sha256": sha,
         }),
     })
 }
 
-fn verify_one(archive: &Path) -> Result<Done> {
-    let (read, file) = restore(archive)?;
+fn verify_one(input: &Input) -> Result<Done> {
+    let (read, file) = restore(input)?;
     let sha = hex(&Sha256::digest(&file));
     Ok(Done {
         read,
         written: 0,
         text: format!("ok: restores to {} bytes  sha256 {sha}\n", file.len()),
         json: json!({
-            "input": archive.display().to_string(),
+            "input": input.json_name(),
             "ok": true,
             "restored_bytes": file.len(),
             "sha256": sha,
@@ -839,15 +1073,14 @@ fn verify_one(archive: &Path) -> Result<Done> {
     })
 }
 
-fn info_one(archive: &Path) -> Result<Done> {
-    let bytes = read(archive)?;
-    let info =
-        archive::inspect(&bytes).with_context(|| format!("reading {}", archive.display()))?;
+fn info_one(input: &Input) -> Result<Done> {
+    let bytes = input.read()?;
+    let info = archive::inspect(&bytes).with_context(|| format!("reading {}", input.name()))?;
     Ok(Done {
         read: bytes.len() as u64,
         written: 0,
         text: info_text(&info),
-        json: info_json(archive, &info),
+        json: info_json(input, &info),
     })
 }
 
@@ -871,12 +1104,11 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("reading {}", path.display()))
 }
 
-fn restore(archive: &Path) -> Result<(u64, Vec<u8>)> {
-    let bytes = read(archive)?;
-    let file = with_spinner_on_terminal(format!("restoring {}", archive.display()), || {
-        archive::unpack(&bytes)
-    })
-    .with_context(|| format!("restoring {}", archive.display()))?;
+fn restore(input: &Input) -> Result<(u64, Vec<u8>)> {
+    let bytes = input.read()?;
+    let name = input.name();
+    let file = with_spinner_on_terminal(format!("restoring {name}"), || archive::unpack(&bytes))
+        .with_context(|| format!("restoring {name}"))?;
     Ok((bytes.len() as u64, file))
 }
 
@@ -991,13 +1223,13 @@ fn layers_json(columns: &[ColumnSize]) -> Value {
         .collect()
 }
 
-fn pack_json(input: &Path, output: &Path, report: &Report) -> Value {
+fn pack_json(input: &Input, output: &Target, report: &Report) -> Value {
     let counts = &report.counts;
     let (side_raw, side_coded) = report.snappy_side();
     json!({
-        "input": input.display().to_string(),
+        "input": input.json_name(),
         "ok": true,
-        "output": output.display().to_string(),
+        "output": output.json_name(),
         "format": "experimental",
         "original_bytes": report.original,
         "archive_bytes": report.archive,
@@ -1036,11 +1268,11 @@ fn pack_json(input: &Path, output: &Path, report: &Report) -> Value {
     })
 }
 
-fn info_json(archive: &Path, info: &Info) -> Value {
+fn info_json(archive: &Input, info: &Info) -> Value {
     json!({
-        "input": archive.display().to_string(),
+        "input": archive.json_name(),
         "ok": true,
-        "archive": archive.display().to_string(),
+        "archive": archive.json_name(),
         "format": "experimental",
         "archive_bytes": info.archive,
         "original_bytes": info.original,
