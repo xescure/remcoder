@@ -12,7 +12,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: xescure/ci/.github/actions/release-packages@00a93c1acc45c7f9be9df291a35998945bff58a9
+      - uses: xescure/ci/.github/actions/release-packages@4196bf1696f03ef6a0e07539416d042b49d035d0
         with:
           packages: release-x86_64-linux
           release: ""
