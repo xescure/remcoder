@@ -2,6 +2,8 @@ name: real-replays
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "23 6 * * 4"
 
 jobs:
   real-replays:
@@ -14,8 +16,16 @@ jobs:
         with:
           packages: release-x86_64-linux
           release: ""
-          test: >-
-            sh "$GITHUB_WORKSPACE/tests/real-replays.sh" 3 ./remcoder-x86_64-linux || {
-            status=$?;
-            [ "$status" -ne 3 ] || echo "::error::Not tested: the replay sources did not deliver enough replays. Re-run this job later.";
-            exit "$status"; }
+          test: |
+            log="$RUNNER_TEMP/real-replays.log"
+            status=0
+            sh "$GITHUB_WORKSPACE/tests/real-replays.sh" 3 ./remcoder-x86_64-linux 2>&1 | tee "$log" || status=$?
+            [ "$status" -eq 3 ] || exit "$status"
+            reason=$(grep 'could not test' "$log" | tail -n 1)
+            if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+              echo "::notice::Not tested on real replays this week: $reason"
+              printf '### Not tested on real replays\n\n%s\n\nThe replay sources did not deliver enough replays; this is not a result about remcoder. The next weekly run tries again.\n' "$reason" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::Not tested: $reason. Re-run this job later."
+            exit 3
