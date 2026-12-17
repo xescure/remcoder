@@ -11,6 +11,11 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: xescure/ci/.github/actions/release-packages@ab50cf30cd1c6f5c1dc87bf746bdeb7a9103e8b7
+      - uses: xescure/ci/.github/actions/release-packages@00a93c1acc45c7f9be9df291a35998945bff58a9
         with:
           packages: release-x86_64-linux release-aarch64-linux release-x86_64-windows
+          test: >-
+            sh "$GITHUB_WORKSPACE/tests/real-replays.sh" 3 ./remcoder-x86_64-linux || {
+            status=$?;
+            [ "$status" -ne 3 ] || echo "::error::Not released: the binaries could not be tested on real replays, so the release did not happen. Re-run this job once the replay sources answer again.";
+            exit "$status"; }
