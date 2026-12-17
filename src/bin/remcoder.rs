@@ -10,8 +10,8 @@ use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use remcoder::archive::{
-    self, Info, LevelError, MAGIC, PackOptions, Packed, Profile, Report, UnpackError, column_name,
-    hex,
+    self, Info, LevelError, MAGIC, PackOptions, Packed, Profile, Report, UnpackError, WRITTEN_BY,
+    column_name, hex,
 };
 use remcoder::backend::ColumnSize;
 use remcoder::codec::Level;
@@ -71,7 +71,7 @@ Standard input and output:
 
 Exit codes:
   0  done
-  1  failed: a file could not be read or written, or another error
+  1  failed: a file could not be read, written or removed, or another error
   2  the command line was not understood
   3  the archive is damaged, is not an archive, or does not restore
   4  the output file exists; nothing is ever overwritten
@@ -91,9 +91,11 @@ Examples:
   remcoder pack replays                     pack each *.dem in the folder replays
   remcoder pack match.dem --json --threads 2
   remcoder pack - -o - < match.dem > match.dem.{EXTENSION}
+  remcoder pack replays --remove-original   keep only the archives, each proven first
 
 {EXPERIMENTAL}
-The tool never deletes or changes the original."
+The original is only removed with --remove-original, once the archive on disk
+is proven to restore it."
     )
 }
 
@@ -103,6 +105,7 @@ fn unpack_examples() -> String {
 Examples:
   remcoder unpack match.dem.{EXTENSION} -o restored.dem
   remcoder unpack archives --out-dir restored
+  remcoder unpack archives --remove-archive
   remcoder unpack match.dem.{EXTENSION} --json
   remcoder unpack - -o - < match.dem.{EXTENSION} > match.dem"
     )
@@ -146,8 +149,10 @@ enum Command {
         long_about = "Pack files, restore each archive in memory and compare; write an archive \
                       only if it gives its input back. Prints the size breakdown.\n\n\
                       Any file can be packed. What is not understood as a replay is stored as \
-                      it is and the breakdown says how much that was. The input is only read: \
-                      the tool never deletes or changes it. The archive format is experimental.",
+                      it is and the breakdown says how much that was. The input is only read \
+                      and never changed; it is removed only with --remove-original, once the \
+                      archive on disk is proven to restore it. The archive format is \
+                      experimental.",
         after_help = pack_examples()
     )]
     Pack(PackArgs),
@@ -220,50 +225,58 @@ struct PackArgs {
         required = true,
         value_name = "FILE",
         help = "Files to pack, or folders to pack each *.dem in. - is standard input, read \
-            whole into memory, not streamed"
+                whole into memory, not streamed"
     )]
     files: Vec<PathBuf>,
     #[arg(
-    long,
-    value_enum,
-    default_value_t = ProfileArg::Balanced,
-    help = "How hard to compress. Each profile restores to the same file"
+        long,
+        value_enum,
+        default_value_t = ProfileArg::Balanced,
+        help = "How hard to compress. Each profile restores to the same file"
     )]
     profile: ProfileArg,
     #[arg(
         long,
         help = "Do not restore and compare the archive before writing it. Faster, but nothing \
-            has checked the archive: it is marked as not verified, and `remcoder verify` \
-            should be run on it before it is trusted"
+                has checked the archive: it is marked as not verified, and `remcoder verify` \
+                should be run on it before it is trusted"
     )]
     no_verify: bool,
     #[arg(
-    short,
-    long,
-    conflicts_with = "out_dir",
-    help = format!(
-        "Archive to write [default: <FILE>.{EXTENSION}, or standard output for -]; - writes \
-         standard output. Only with a single FILE, not a folder. Never overwritten"
-    )
+        long,
+        conflicts_with = "no_verify",
+        help = "Remove each original once its archive is on disk under its final name, read \
+                back and proven to restore it to the same size and SHA-256. A file that fails \
+                or is skipped keeps its original. Not with --no-verify or -"
+    )]
+    remove_original: bool,
+    #[arg(
+        short,
+        long,
+        conflicts_with = "out_dir",
+        help = format!(
+            "Archive to write [default: <FILE>.{EXTENSION}, or standard output for -]; - writes \
+             standard output. Only with a single FILE, not a folder. Never overwritten"
+        )
     )]
     output: Option<PathBuf>,
     #[arg(
-    long,
-    value_name = "DIR",
-    help = format!(
-        "Directory to write the archives into, as <name of FILE>.{EXTENSION}. \
-         Created if missing"
-    )
+        long,
+        value_name = "DIR",
+        help = format!(
+            "Directory to write the archives into, as <name of FILE>.{EXTENSION}. \
+             Created if missing"
+        )
     )]
     out_dir: Option<PathBuf>,
     #[arg(
-    long,
-    value_enum,
-    default_value_t = LevelArg::Entities,
-    hide = true,
-    help = "How much of the replay's structure to use. If an archive at this level does \
-            not restore exactly, the next lower level is used and the breakdown says so. \
-            A knob for debugging, left out of the help"
+        long,
+        value_enum,
+        default_value_t = LevelArg::Entities,
+        hide = true,
+        help = "How much of the replay's structure to use. If an archive at this level does \
+                not restore exactly, the next lower level is used and the breakdown says so. \
+                A knob for debugging, left out of the help"
     )]
     level: LevelArg,
     #[arg(
@@ -275,8 +288,8 @@ struct PackArgs {
         long,
         value_name = "N",
         help = "Worker threads [default: one per CPU]. The archive is the same at any number. \
-            Packing a large replay with profile max takes up to 0.7 GB of memory per \
-            thread that is compressing"
+                Packing a large replay with profile max takes up to 0.7 GB of memory per \
+                thread that is compressing"
     )]
     threads: Option<usize>,
 }
@@ -284,34 +297,41 @@ struct PackArgs {
 #[derive(Args)]
 struct UnpackArgs {
     #[arg(
-    required = true,
-    value_name = "ARCHIVE",
-    help = format!(
-        "Archives to restore, or folders to restore each *.{EXTENSION} in. - is standard \
-         input, read whole into memory, not streamed"
-    )
+        required = true,
+        value_name = "ARCHIVE",
+        help = format!(
+            "Archives to restore, or folders to restore each *.{EXTENSION} in. - is standard \
+             input, read whole into memory, not streamed"
+        )
     )]
     archives: Vec<PathBuf>,
     #[arg(
-    short,
-    long,
-    conflicts_with = "out_dir",
-    help = format!(
-        "File to write [default: <ARCHIVE> without \".{EXTENSION}\", or standard output \
-         for -]; - writes standard output. Only with a single ARCHIVE, not a folder. Never \
-         overwritten"
-    )
+        short,
+        long,
+        conflicts_with = "out_dir",
+        help = format!(
+            "File to write [default: <ARCHIVE> without \".{EXTENSION}\", or standard output \
+             for -]; - writes standard output. Only with a single ARCHIVE, not a folder. Never \
+             overwritten"
+        )
     )]
     output: Option<PathBuf>,
     #[arg(
-    long,
-    value_name = "DIR",
-    help = format!(
-        "Directory to write the restored files into, under the archive's name \
-         without \".{EXTENSION}\". Created if missing"
-    )
+        long,
+        value_name = "DIR",
+        help = format!(
+            "Directory to write the restored files into, under the archive's name \
+             without \".{EXTENSION}\". Created if missing"
+        )
     )]
     out_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Remove each archive once the restored file is on disk under its final name, \
+                read back and proven to match the size and SHA-256 the archive records. A file \
+                that fails or is skipped keeps its archive. Not with -"
+    )]
+    remove_archive: bool,
     #[arg(
         long,
         help = "Print one JSON object per archive, one per line, instead of text"
@@ -321,7 +341,7 @@ struct UnpackArgs {
         long,
         value_name = "N",
         help = "Worker threads for restoring [default: one per CPU]. The restored file is the \
-            same at any number"
+                same at any number"
     )]
     threads: Option<usize>,
 }
@@ -370,6 +390,36 @@ impl From<LevelArg> for Level {
 #[error("{} exists; refusing to overwrite it", .0.display())]
 struct OutputExists(PathBuf);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{} as read back from disk does not give the input back; the input is kept", .0.display())]
+struct NotProven(PathBuf);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{} changed after it was read; it is kept", .0.display())]
+struct InputChanged(PathBuf);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Fingerprint {
+    bytes: u64,
+    sha256: [u8; 32],
+}
+
+impl Fingerprint {
+    fn of(data: &[u8]) -> Fingerprint {
+        Fingerprint {
+            bytes: data.len() as u64,
+            sha256: Sha256::digest(data).into(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputLeft {
+    Untouched,
+    Removed,
+    RemovalFailed(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Outcome {
     Done,
@@ -404,6 +454,7 @@ struct Done {
     written: u64,
     text: String,
     json: Value,
+    input_left: InputLeft,
 }
 
 enum Input {
@@ -434,11 +485,13 @@ struct Tally {
     failed: u64,
     read: u64,
     written: u64,
+    removed: u64,
 }
 
 struct Batch {
     json: bool,
     report_to: Stream,
+    removing: bool,
 }
 
 fn main() -> ExitCode {
@@ -525,6 +578,7 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         files,
         profile,
         no_verify,
+        remove_original,
         output,
         out_dir,
         level,
@@ -540,7 +594,20 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         json,
         "an archive",
     );
+    refuse_removal_with_standard_streams(
+        remove_original,
+        "--remove-original",
+        reads_standard_input,
+        output.as_deref(),
+    );
     set_threads(threads)?;
+    if remove_original {
+        eprintln!(
+            "warning: the archive format is experimental: archives are only promised to be \
+             readable by remcoder {WRITTEN_BY}, the version that wrote them. Keep this version \
+             of the tool."
+        );
+    }
     let options = PackOptions {
         level: level.into(),
         profile: profile.into(),
@@ -548,9 +615,14 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         ..PackOptions::default()
     };
     let items = items(files, REPLAY_EXTENSION)?;
-    Batch { json, report_to }.each(&items, |item| {
+    let batch = Batch {
+        json,
+        report_to,
+        removing: remove_original,
+    };
+    batch.each(&items, |item| {
         let target = target(item, output.as_deref(), out_dir.as_deref(), with_extension)?;
-        pack_one(&item.input, &target, &options)
+        pack_one(&item.input, &target, &options, remove_original)
     })
 }
 
@@ -559,6 +631,7 @@ fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
         archives,
         output,
         out_dir,
+        remove_archive,
         json,
         threads,
     } = arguments;
@@ -571,16 +644,27 @@ fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
         json,
         "a replay",
     );
+    refuse_removal_with_standard_streams(
+        remove_archive,
+        "--remove-archive",
+        reads_standard_input,
+        output.as_deref(),
+    );
     set_threads(threads)?;
     let items = items(archives, EXTENSION)?;
-    Batch { json, report_to }.each(&items, |item| {
+    let batch = Batch {
+        json,
+        report_to,
+        removing: remove_archive,
+    };
+    batch.each(&items, |item| {
         let target = target(
             item,
             output.as_deref(),
             out_dir.as_deref(),
             without_extension,
         )?;
-        unpack_one(&item.input, &target)
+        unpack_one(&item.input, &target, remove_archive)
     })
 }
 
@@ -647,6 +731,19 @@ fn refuse_standard_output_misused(
         ));
     }
     Stream::Err
+}
+
+fn refuse_removal_with_standard_streams(
+    removes: bool,
+    flag: &str,
+    reads_standard_input: bool,
+    output: Option<&Path>,
+) {
+    if removes && (reads_standard_input || output.is_some_and(is_standard_stream)) {
+        usage_error(&format!(
+            "{flag} removes files, so it cannot be used with -"
+        ));
+    }
 }
 
 fn with_hidden_arguments_removed(cli: clap::Command) -> clap::Command {
@@ -743,10 +840,10 @@ fn bare(files: Vec<PathBuf>) -> Result<Outcome> {
         };
         if !item.in_folder && is_archive(file)? {
             let target = Target::File(beside_or_in(file, None, without_extension)?);
-            unpack_one(&item.input, &target)
+            unpack_one(&item.input, &target, false)
         } else {
             let target = Target::File(beside_or_in(file, None, with_extension)?);
-            pack_one(&item.input, &target, &options)
+            pack_one(&item.input, &target, &options, false)
         }
     })
 }
@@ -803,6 +900,16 @@ fn print_to(stream: Stream, bytes: &[u8]) -> Result<Printed> {
 
 fn write_all_and_flush(mut sink: impl Write, bytes: &[u8]) -> io::Result<()> {
     sink.write_all(bytes).and_then(|()| sink.flush())
+}
+
+impl InputLeft {
+    fn describe(&self, input: &str) -> String {
+        match self {
+            InputLeft::Untouched => format!("kept {input}\n"),
+            InputLeft::Removed => format!("removed {input}\n"),
+            InputLeft::RemovalFailed(reason) => format!("kept {input}: {reason}\n"),
+        }
+    }
 }
 
 impl Input {
@@ -872,6 +979,7 @@ impl Batch {
         Batch {
             json,
             report_to: Stream::Out,
+            removing: false,
         }
     }
 
@@ -904,56 +1012,93 @@ impl Batch {
         several_files: bool,
         tally: &mut Tally,
     ) -> (String, Outcome) {
-        let input = item.input.name();
         match result {
-            Ok(done) => {
-                tally.done += 1;
-                tally.read += done.read;
-                tally.written += done.written;
-                let report = if self.json {
-                    format!("{}\n", done.json)
-                } else if several_files {
-                    format!("== {input}\n{}", done.text)
-                } else {
-                    done.text
-                };
-                (report, Outcome::Done)
-            }
+            Ok(done) => self.done(item, done, several_files, tally),
             Err(error) => match error.downcast_ref::<OutputExists>() {
                 Some(OutputExists(output)) if item.in_folder => {
                     tally.skipped += 1;
-                    let report = if self.json {
-                        let skipped = json!({
-                            "input": item.input.json_name(),
-                            "ok": true,
-                            "skipped": true,
-                            "output": output.display().to_string(),
-                        });
-                        format!("{skipped}\n")
-                    } else {
-                        format!("skipped {input}: {} exists\n", output.display())
-                    };
-                    (report, Outcome::Done)
+                    (self.skipped(item, output), Outcome::Done)
                 }
                 _ => {
                     tally.failed += 1;
-                    let outcome = Outcome::of(&error);
-                    eprintln!("error: {error:#}");
-                    let report = if self.json {
-                        let failure = json!({
-                            "input": item.input.json_name(),
-                            "ok": false,
-                            "error": format!("{error:#}"),
-                            "exit_code": outcome.code(),
-                        });
-                        format!("{failure}\n")
-                    } else {
-                        String::new()
-                    };
-                    (report, outcome)
+                    self.failed(item, &error)
                 }
             },
         }
+    }
+
+    fn done(
+        &self,
+        item: &Item,
+        mut done: Done,
+        several_files: bool,
+        tally: &mut Tally,
+    ) -> (String, Outcome) {
+        tally.done += 1;
+        tally.read += done.read;
+        tally.written += done.written;
+        let input = item.input.name();
+        let outcome = match &done.input_left {
+            InputLeft::Removed => {
+                tally.removed += 1;
+                Outcome::Done
+            }
+            InputLeft::RemovalFailed(_) => Outcome::Failed,
+            InputLeft::Untouched => Outcome::Done,
+        };
+        if self.removing {
+            done.json["input_removed"] = (done.input_left == InputLeft::Removed).into();
+            if let InputLeft::RemovalFailed(reason) = &done.input_left {
+                done.json["removal_error"] = reason.as_str().into();
+            }
+            done.text.push_str(&done.input_left.describe(&input));
+        }
+        let report = if self.json {
+            format!("{}\n", done.json)
+        } else if several_files {
+            format!("== {input}\n{}", done.text)
+        } else {
+            done.text
+        };
+        (report, outcome)
+    }
+
+    fn skipped(&self, item: &Item, output: &Path) -> String {
+        if !self.json {
+            return format!(
+                "skipped {}: {} exists\n",
+                item.input.name(),
+                output.display()
+            );
+        }
+        let mut skipped = json!({
+            "input": item.input.json_name(),
+            "ok": true,
+            "skipped": true,
+            "output": output.display().to_string(),
+        });
+        if self.removing {
+            skipped["input_removed"] = false.into();
+        }
+        format!("{skipped}\n")
+    }
+
+    fn failed(&self, item: &Item, error: &anyhow::Error) -> (String, Outcome) {
+        let outcome = Outcome::of(error);
+        eprintln!("error: {error:#}");
+        if !self.json {
+            return (String::new(), outcome);
+        }
+        let mut failure = json!({
+            "input": item.input.json_name(),
+            "ok": false,
+            "error": format!("{error:#}"),
+            "exit_code": outcome.code(),
+        });
+        if self.removing {
+            failure["input_removed"] = false.into();
+        }
+        (format!("{failure}\n"), outcome)
     }
 
     fn summarize(&self, tally: &Tally, files: usize) -> Result<()> {
@@ -963,11 +1108,16 @@ impl Batch {
             failed,
             read,
             written,
+            removed,
         } = tally;
-        let summary = format!(
+        let mut summary = format!(
             "{files} files: {done} done, {skipped} skipped, {failed} failed; read {read} bytes, \
              wrote {written} bytes"
         );
+        if self.removing {
+            let kept = files as u64 - removed;
+            summary.push_str(&format!("; removed {removed}, kept {kept}"));
+        }
         let json_lines_stay_alone_on_standard_output = self.json;
         let summary_to = if json_lines_stay_alone_on_standard_output {
             Stream::Err
@@ -1015,7 +1165,12 @@ fn without_extension(name: &std::ffi::OsStr) -> Result<OsString> {
     }
 }
 
-fn pack_one(input: &Input, target: &Target, options: &PackOptions<'_>) -> Result<Done> {
+fn pack_one(
+    input: &Input,
+    target: &Target,
+    options: &PackOptions<'_>,
+    remove_original: bool,
+) -> Result<Done> {
     target.refuse_existing_before_the_work_starts()?;
     let bytes = input.read()?;
     let name = input.name();
@@ -1026,21 +1181,40 @@ fn pack_one(input: &Input, target: &Target, options: &PackOptions<'_>) -> Result
         .with_context(|| format!("packing {name}"))?;
     target.write(&archive)?;
     warn_on_standard_error_of_levels_that_failed(&report);
+    let input_left = if remove_original {
+        let original = Fingerprint::of(&bytes);
+        let restored_from_disk = |on_disk: Vec<u8>| Ok(archive::unpack(&on_disk)?);
+        remove_input_once_proven(input, target, &original, &original, restored_from_disk)?
+    } else {
+        InputLeft::Untouched
+    };
     Ok(Done {
         read: bytes.len() as u64,
         written: archive.len() as u64,
         text: format!("{report}\nwrote {}\n", target.name()),
         json: pack_json(input, target, &report),
+        input_left,
     })
 }
 
-fn unpack_one(input: &Input, target: &Target) -> Result<Done> {
+fn unpack_one(input: &Input, target: &Target, remove_archive: bool) -> Result<Done> {
     target.refuse_existing_before_the_work_starts()?;
-    let (read, file) = restore(input)?;
+    let (archive, file) = restore(input)?;
     target.write(&file)?;
+    let input_left = if remove_archive {
+        let info = archive::inspect(&archive)?;
+        let recorded = Fingerprint {
+            bytes: info.original,
+            sha256: info.sha256,
+        };
+        let as_read = Fingerprint::of(&archive);
+        remove_input_once_proven(input, target, &as_read, &recorded, Ok)?
+    } else {
+        InputLeft::Untouched
+    };
     let sha = hex(&Sha256::digest(&file));
     Ok(Done {
-        read,
+        read: archive.len() as u64,
         written: file.len() as u64,
         text: format!(
             "restored {} bytes  sha256 {sha}\nwrote {}\n",
@@ -1054,14 +1228,15 @@ fn unpack_one(input: &Input, target: &Target) -> Result<Done> {
             "restored_bytes": file.len(),
             "sha256": sha,
         }),
+        input_left,
     })
 }
 
 fn verify_one(input: &Input) -> Result<Done> {
-    let (read, file) = restore(input)?;
+    let (archive, file) = restore(input)?;
     let sha = hex(&Sha256::digest(&file));
     Ok(Done {
-        read,
+        read: archive.len() as u64,
         written: 0,
         text: format!("ok: restores to {} bytes  sha256 {sha}\n", file.len()),
         json: json!({
@@ -1070,6 +1245,7 @@ fn verify_one(input: &Input) -> Result<Done> {
             "restored_bytes": file.len(),
             "sha256": sha,
         }),
+        input_left: InputLeft::Untouched,
     })
 }
 
@@ -1081,6 +1257,7 @@ fn info_one(input: &Input) -> Result<Done> {
         written: 0,
         text: info_text(&info),
         json: info_json(input, &info),
+        input_left: InputLeft::Untouched,
     })
 }
 
@@ -1104,12 +1281,80 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("reading {}", path.display()))
 }
 
-fn restore(input: &Input) -> Result<(u64, Vec<u8>)> {
+fn restore(input: &Input) -> Result<(Vec<u8>, Vec<u8>)> {
     let bytes = input.read()?;
     let name = input.name();
     let file = with_spinner_on_terminal(format!("restoring {name}"), || archive::unpack(&bytes))
         .with_context(|| format!("restoring {name}"))?;
-    Ok((bytes.len() as u64, file))
+    Ok((bytes, file))
+}
+
+fn remove_input_once_proven(
+    input: &Input,
+    target: &Target,
+    input_as_read: &Fingerprint,
+    output_restores_to: &Fingerprint,
+    restored_from: impl FnOnce(Vec<u8>) -> Result<Vec<u8>>,
+) -> Result<InputLeft> {
+    let (Input::File(input), Target::File(output)) = (input, target) else {
+        bail!("only a file is removed, never a standard stream");
+    };
+    remove_once_proven(
+        input,
+        input_as_read,
+        || prove_on_disk(output, output_restores_to, restored_from),
+        |input| fs::remove_file(input),
+    )
+}
+
+fn remove_once_proven(
+    input: &Path,
+    as_read: &Fingerprint,
+    prove_output: impl FnOnce() -> Result<()>,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<InputLeft> {
+    prove_output()?;
+    if Fingerprint::of(&read(input)?) != *as_read {
+        bail!(InputChanged(input.to_path_buf()));
+    }
+    Ok(match remove(input) {
+        Ok(()) => InputLeft::Removed,
+        Err(error) => {
+            let reason = format!("removing it failed: {error}");
+            eprintln!("warning: {} was kept, {reason}", input.display());
+            InputLeft::RemovalFailed(reason)
+        }
+    })
+}
+
+fn prove_on_disk(
+    output: &Path,
+    restores_to: &Fingerprint,
+    restored_from: impl FnOnce(Vec<u8>) -> Result<Vec<u8>>,
+) -> Result<()> {
+    sync_folder_of(output)?;
+    let restored = restored_from(read(output)?)
+        .with_context(|| format!("checking {} as read back from disk", output.display()))?;
+    if Fingerprint::of(&restored) != *restores_to {
+        bail!(NotProven(output.to_path_buf()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_folder_of(path: &Path) -> Result<()> {
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(folder)
+        .and_then(|folder| folder.sync_all())
+        .with_context(|| format!("flushing {} to disk", folder.display()))
+}
+
+#[cfg(not(unix))]
+fn sync_folder_of(_names_reach_the_disk_with_the_file_on_windows: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn refuse_existing_before_the_work_starts(path: &Path) -> Result<()> {
@@ -1386,6 +1631,83 @@ mod tests {
         assert_eq!(fs::read(&to).ok().as_deref(), Some(&b"the data"[..]));
         assert!(copy_new(&dir.join("missing"), &dir.join("none")).is_err());
         assert_eq!(names(&dir), ["from", "to"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn failing_step() -> Result<()> {
+        bail!("injected failure")
+    }
+
+    fn remove(input: &Path) -> io::Result<()> {
+        fs::remove_file(input)
+    }
+
+    #[test]
+    fn an_output_not_proven_keeps_the_input() {
+        let dir = scratch("not-proven");
+        let input = dir.join("match.dem");
+        assert!(fs::write(&input, b"the replay").is_ok());
+        let as_read = Fingerprint::of(b"the replay");
+        let kept = remove_once_proven(&input, &as_read, failing_step, remove);
+        assert!(kept.is_err_and(|e| e.to_string() == "injected failure"));
+        assert_eq!(fs::read(&input).ok().as_deref(), Some(&b"the replay"[..]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_input_changed_since_it_was_read_is_kept() {
+        let dir = scratch("changed");
+        let input = dir.join("match.dem");
+        assert!(fs::write(&input, b"the replay, grown since").is_ok());
+        let as_read = Fingerprint::of(b"the replay");
+        let kept = remove_once_proven(&input, &as_read, || Ok(()), remove);
+        assert!(kept.is_err_and(|e| e.downcast_ref::<InputChanged>().is_some()));
+        assert!(input.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_removal_that_fails_is_reported_and_keeps_the_input() {
+        let dir = scratch("removal-fails");
+        let input = dir.join("match.dem");
+        assert!(fs::write(&input, b"the replay").is_ok());
+        let as_read = Fingerprint::of(b"the replay");
+        let denied = |_: &Path| Err(io::Error::new(io::ErrorKind::PermissionDenied, "no access"));
+        let left = remove_once_proven(&input, &as_read, || Ok(()), denied);
+        assert!(
+            matches!(left, Ok(InputLeft::RemovalFailed(reason)) if reason.contains("no access"))
+        );
+        assert!(input.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_proven_output_removes_exactly_its_input() {
+        let dir = scratch("removed");
+        for name in ["match.dem", "match.dem.remc", "other.dem"] {
+            assert!(fs::write(dir.join(name), name).is_ok());
+        }
+        let input = dir.join("match.dem");
+        let as_read = Fingerprint::of(b"match.dem");
+        let left = remove_once_proven(&input, &as_read, || Ok(()), remove);
+        assert_eq!(left.ok(), Some(InputLeft::Removed));
+        assert_eq!(names(&dir), ["match.dem.remc", "other.dem"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_output_is_proven_only_by_what_is_on_disk() {
+        let dir = scratch("proof");
+        let output = dir.join("restored.dem");
+        assert!(fs::write(&output, b"the replay").is_ok());
+        let as_packed = Fingerprint::of(b"the replay");
+        assert!(prove_on_disk(&output, &as_packed, Ok).is_ok());
+        assert!(fs::write(&output, b"the replaY").is_ok());
+        let differs = prove_on_disk(&output, &as_packed, Ok);
+        assert!(differs.is_err_and(|e| e.downcast_ref::<NotProven>().is_some()));
+        let restoring_fails = |_| failing_step().map(|()| Vec::new());
+        assert!(prove_on_disk(&output, &as_packed, restoring_fails).is_err());
+        assert!(prove_on_disk(&dir.join("missing"), &as_packed, Ok).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

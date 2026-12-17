@@ -817,6 +817,181 @@ fn a_folder_stands_for_the_replays_or_archives_directly_in_it() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn an_input_is_removed_only_once_its_output_is_proven() {
+    let (replay, _) = made_up_replay();
+    let shorter = &replay[..replay.len() / 2];
+    let (dir, path) = scratch("cli-remove");
+    fs::create_dir(path("replays")).unwrap();
+    fs::write(path("replays/a.dem"), shorter).unwrap();
+    fs::write(path("replays/b.dem"), &replay).unwrap();
+    fs::write(path("replays/b.dem.remc"), b"already here").unwrap();
+    fs::write(path("replays/c.dem.partial"), &replay).unwrap();
+
+    let ran = run(&[
+        "pack",
+        &path("replays"),
+        "--remove-original",
+        "--level",
+        "raw",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stderr.matches("warning:").count(), 1, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains(&format!("readable by remcoder {WRITTEN_BY}"))
+    );
+    assert!(
+        ran.stdout
+            .contains(&format!("removed {}\n", path("replays/a.dem")))
+    );
+    assert!(
+        ran.stdout.contains("2 files: 1 done, 1 skipped, 0 failed")
+            && ran.stdout.contains("; removed 1, kept 1"),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(
+        listing(&dir.join("replays")),
+        ["a.dem.remc", "b.dem", "b.dem.remc", "c.dem.partial"]
+    );
+    assert_eq!(run(&["verify", &path("replays/a.dem.remc")]).code, 0);
+
+    let ran = run(&[
+        "unpack",
+        &path("replays/a.dem.remc"),
+        "--remove-archive",
+        "--json",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(report["input_removed"], true);
+    assert_eq!(fs::read(path("replays/a.dem")).unwrap(), shorter);
+    assert!(!dir.join("replays/a.dem.remc").exists());
+
+    fs::remove_file(path("replays/b.dem.remc")).unwrap();
+    let ran = run(&[
+        "pack",
+        &path("replays/b.dem"),
+        "--remove-original",
+        "--json",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(
+        (&report["input_removed"], &report["verified"]),
+        (&true.into(), &true.into())
+    );
+    let unpack_into_restored = [
+        "unpack",
+        &path("replays/b.dem.remc"),
+        "-o",
+        &path("restored/b.dem"),
+        "--remove-archive",
+    ];
+    let into_a_missing_folder = run(&unpack_into_restored);
+    assert_eq!(
+        into_a_missing_folder.code, FAILED,
+        "{}",
+        into_a_missing_folder.stderr
+    );
+    assert!(dir.join("replays/b.dem.remc").exists());
+    fs::create_dir(path("restored")).unwrap();
+    let ran = run(&unpack_into_restored);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(fs::read(path("restored/b.dem")).unwrap(), replay);
+    assert_eq!(listing(&dir.join("replays")), ["a.dem", "c.dem.partial"]);
+
+    assert_eq!(
+        run(&["pack", &path("replays/a.dem"), "-o", &path("a.remc")]).code,
+        0
+    );
+    let mut damaged = fs::read(path("a.remc")).unwrap();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    fs::write(path("damaged.remc"), &damaged).unwrap();
+    let ran = run(&[
+        "unpack",
+        &path("damaged.remc"),
+        "--remove-archive",
+        "--json",
+    ]);
+    assert_eq!(ran.code, DAMAGED_OR_NOT_AN_ARCHIVE, "{}", ran.stderr);
+    let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(
+        (&report["ok"], &report["input_removed"]),
+        (&false.into(), &false.into())
+    );
+    assert_eq!(fs::read(path("damaged.remc")).unwrap(), damaged);
+
+    let refused: [&[&str]; 5] = [
+        &[
+            "pack",
+            &path("replays/a.dem"),
+            "--remove-original",
+            "--no-verify",
+        ],
+        &["pack", "-", "-o", &path("x.remc"), "--remove-original"],
+        &[
+            "pack",
+            &path("replays/a.dem"),
+            "-o",
+            "-",
+            "--remove-original",
+        ],
+        &["unpack", "-", "-o", &path("x.dem"), "--remove-archive"],
+        &[&path("replays/a.dem"), "--remove-original"],
+    ];
+    for args in refused {
+        let ran = run_reading(&path("a.remc"), args);
+        assert_eq!(ran.code, USAGE_ERROR, "{args:?}: {}", ran.stderr);
+    }
+    assert_eq!(fs::read(path("replays/a.dem")).unwrap(), shorter);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_input_that_cannot_be_removed_is_kept_with_a_warning_and_exit_1() {
+    use std::os::unix::fs::PermissionsExt;
+    let (replay, _) = made_up_replay();
+    let (dir, path) = scratch("cli-remove-denied");
+    fs::create_dir(path("locked")).unwrap();
+    fs::write(path("locked/match.dem"), &replay).unwrap();
+    fs::set_permissions(path("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    let permissions_hold = File::create(path("locked/probe")).is_err();
+    if permissions_hold {
+        let ran = run(&[
+            "pack",
+            &path("locked/match.dem"),
+            "--out-dir",
+            &path("out"),
+            "--remove-original",
+            "--level",
+            "raw",
+            "--json",
+        ]);
+        assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+        assert!(
+            ran.stderr.contains("was kept, removing it failed"),
+            "{}",
+            ran.stderr
+        );
+        let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+        assert_eq!(
+            (&report["ok"], &report["input_removed"]),
+            (&true.into(), &false.into())
+        );
+        assert!(report["removal_error"].is_string());
+        assert_eq!(fs::read(path("locked/match.dem")).unwrap(), replay);
+        assert_eq!(run(&["verify", &path("out/match.dem.remc")]).code, 0);
+    } else {
+        eprintln!("skipped: permissions do not hold for this user");
+    }
+    fs::set_permissions(path("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 struct RanWithData {
     code: i32,
     stdout: Vec<u8>,
