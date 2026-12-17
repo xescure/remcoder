@@ -1,0 +1,21 @@
+name: real-replays
+
+on:
+  workflow_dispatch:
+
+jobs:
+  real-replays:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: xescure/ci/.github/actions/release-packages@00a93c1acc45c7f9be9df291a35998945bff58a9
+        with:
+          packages: release-x86_64-linux
+          release: ""
+          test: >-
+            sh "$GITHUB_WORKSPACE/tests/real-replays.sh" 3 ./remcoder-x86_64-linux || {
+            status=$?;
+            [ "$status" -ne 3 ] || echo "::error::Not tested: the replay sources did not deliver enough replays. Re-run this job later.";
+            exit "$status"; }
