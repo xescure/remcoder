@@ -24,10 +24,19 @@
           system: f (perPkgs nixpkgs.legacyPackages.${system})
         );
 
+      releasesBuiltOn = nixpkgs.legacyPackages.x86_64-linux;
+      releaseTargets = {
+        x86_64-linux = releasesBuiltOn.pkgsCross.musl64;
+        aarch64-linux = releasesBuiltOn.pkgsCross.aarch64-multiplatform-musl;
+        x86_64-windows = releasesBuiltOn.pkgsCross.mingw-msvcrt-x86_64;
+      };
+      referenceTarget = "x86_64-linux";
+
       perPkgs =
         pkgs:
         let
           craneLib = crane.mkLib pkgs;
+          hostPlatform = pkgs.stdenv.hostPlatform;
 
           common = {
             src = pkgs.lib.fileset.toSource {
@@ -38,15 +47,18 @@
               ];
             };
             strictDeps = true;
+          }
+          // pkgs.lib.optionalAttrs hostPlatform.isMusl {
+            "CARGO_TARGET_${hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" = "-C target-feature=+crt-static";
           };
           cargoArtifacts = craneLib.buildDepsOnly common;
           withDeps = common // {
             inherit cargoArtifacts;
           };
 
-          crateRoots = "src/lib.rs src/bin/remcoder.rs tests/roundtrip.rs";
+          crateRoots = "src/lib.rs src/bin/remcoder.rs tests/roundtrip.rs examples/made_up_replay.rs";
 
-          canRunWhatItBuilds = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
+          canRunWhatItBuilds = pkgs.stdenv.buildPlatform.canExecute hostPlatform;
 
           package = craneLib.buildPackage (
             withDeps
@@ -65,6 +77,35 @@
             }
           );
 
+          release =
+            target:
+            let
+              executable = "remcoder${hostPlatform.extensions.executable}";
+              released = "$out/remcoder-${target}${hostPlatform.extensions.executable}";
+              strip = "${pkgs.stdenv.cc.bintools.bintools}/bin/${pkgs.stdenv.cc.targetPrefix}strip";
+            in
+            pkgs.buildPackages.runCommand "remcoder-${target}" { } ''
+              install -D -m 755 ${package}/bin/${executable} ${released}
+              ${strip} --strip-all ${released}
+              chmod 555 ${released}
+            '';
+
+          madeUpReplay = craneLib.mkCargoDerivation (
+            withDeps
+            // {
+              pname = "remcoder-made-up-replay";
+              doInstallCargoArtifacts = false;
+              buildPhaseCargoCommand = "cargo run --release --locked --example made_up_replay -- made-up-replay.dem";
+              installPhaseCommand = "install -D -m 444 made-up-replay.dem $out";
+            }
+          );
+
+          smokeTest =
+            program:
+            pkgs.runCommand "remcoder-smoke" { } ''
+              RAYON_NUM_THREADS=$NIX_BUILD_CORES sh ${./tests/smoke.sh} ${madeUpReplay} ${program} >$out
+            '';
+
           checks = {
             inherit package;
             test = craneLib.cargoTest withDeps;
@@ -79,10 +120,19 @@
               ${pkgs.rustfmt}/bin/rustfmt --edition 2024 --check ${crateRoots}
               touch $out
             '';
+          }
+          // pkgs.lib.optionalAttrs canRunWhatItBuilds {
+            smoke = smokeTest "${package}/bin/remcoder";
           };
         in
         {
-          inherit package checks;
+          inherit
+            package
+            release
+            madeUpReplay
+            smokeTest
+            checks
+            ;
 
           formatter = pkgs.writeShellScriptBin "remcoder-fmt" ''
             exec ${pkgs.rustfmt}/bin/rustfmt --edition 2024 "$@" ${crateRoots}
@@ -93,11 +143,32 @@
             packages = [ pkgs.just ];
           };
         };
+
+      releases = nixpkgs.lib.mapAttrs (target: pkgs: (perPkgs pkgs).release target) releaseTargets;
+      reference = perPkgs releasesBuiltOn;
     in
     {
-      packages = forEachSystem (s: {
-        default = s.package;
-      });
+      packages =
+        nixpkgs.lib.recursiveUpdate
+          (forEachSystem (s: {
+            default = s.package;
+          }))
+          {
+            ${releasesBuiltOn.stdenv.hostPlatform.system} =
+              {
+                smoke = releasesBuiltOn.runCommand "remcoder-smoke" { } ''
+                  install -D -m 444 ${./tests/smoke.sh} $out/smoke.sh
+                  install -D -m 444 ${reference.madeUpReplay} $out/made-up-replay.dem
+                  install -D -m 444 ${
+                    reference.smokeTest "${releases.${referenceTarget}}/remcoder-${referenceTarget}"
+                  } $out/archives.sha256
+                '';
+              }
+              // nixpkgs.lib.mapAttrs' (target: release: {
+                name = "release-${target}";
+                value = release;
+              }) releases;
+          };
       checks = forEachSystem (s: s.checks);
       formatter = forEachSystem (s: s.formatter);
       devShells = forEachSystem (s: {

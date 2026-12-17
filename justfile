@@ -2,9 +2,32 @@
 default:
     @just --list
 
-[doc('Everything CI runs: package, tests, clippy, formatting.')]
+[doc('Everything CI runs, with emulators standing in for the ARM64 and Windows runners.')]
+ci: check release smoke-emulated
+
+[doc('The flake checks: package, tests, clippy, formatting, smoke test.')]
 check:
     nix flake check
+
+[doc('Build the release binaries and the smoke reference, which smoke-tests the x86-64 binary.')]
+release:
+    nix build --no-link --print-out-paths .#release-x86_64-linux .#release-aarch64-linux .#release-x86_64-windows .#smoke
+
+[doc('Smoke-test the ARM64 binary under qemu-user and the Windows one under wine against the x86-64 archives.')]
+smoke-emulated:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    built() { nix build --no-link --print-out-paths "$@"; }
+    smoke=$(built .#smoke)
+    arm=$(built .#release-aarch64-linux)
+    windows=$(built .#release-x86_64-windows)
+    qemu=$(built --inputs-from . nixpkgs#qemu-user)
+    wine=$(built --inputs-from . nixpkgs#wine64)
+    against_x86_64=(sh "$smoke/smoke.sh" --expect "$smoke/archives.sha256" "$smoke/made-up-replay.dem")
+    "${against_x86_64[@]}" "$qemu/bin/qemu-aarch64" "$arm/remcoder-aarch64-linux"
+    prefix=$(mktemp -d)
+    trap 'rm -rf "$prefix"' EXIT
+    WINEPREFIX=$prefix WINEDEBUG=-all "${against_x86_64[@]}" "$wine/bin/wine" "$windows/remcoder-x86_64-windows.exe"
 
 [doc('Build the package with Nix; the program is at result/bin/remcoder.')]
 build:
