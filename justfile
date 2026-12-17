@@ -49,6 +49,13 @@ fmt:
 real-replays dir:
     REMCODER_REPLAYS={{dir}} cargo test --release real_replays -- --nocapture
 
+[doc('Pack, restore and compare COUNT recent public replays from Valve with the static x86-64 release binary, as a release does.')]
+recent-replays count="3":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    release=$(nix build --no-link --print-out-paths .#release-x86_64-linux)
+    sh tests/real-replays.sh {{count}} "$release/remcoder-x86_64-linux"
+
 [doc('Pack one file to a temporary archive, unpack it and compare with the original.')]
 roundtrip file:
     #!/usr/bin/env bash

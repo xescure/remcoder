@@ -140,7 +140,13 @@
 
           devShell = craneLib.devShell {
             inherit checks;
-            packages = [ pkgs.just ];
+            packages = [
+              pkgs.just
+              pkgs.curl
+              pkgs.jq
+              pkgs.zstd
+              pkgs.bzip2
+            ];
           };
         };
 
