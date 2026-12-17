@@ -37,6 +37,7 @@ done
 
 finish() {
   status=$?
+  [ "$status" -eq 0 ] || cat "$work/reports" >&2 2>/dev/null
   rm -rf "$work"
   [ "$status" -eq 0 ] || echo "smoke: failed" >&2
   exit "$status"
@@ -62,6 +63,34 @@ rm bare/replay.dem
 "$@" bare/replay.dem.remc </dev/null >/dev/null
 cmp replay.dem bare/replay.dem
 echo "smoke: bare-file mode packs like balanced and restores exactly" >&2
+
+mkdir folder
+cp replay.dem folder/replay.dem
+cp replay.dem folder/next.dem.partial
+echo notes >folder/notes.txt
+"$@" pack --profile light folder </dev/null >/dev/null
+cmp light.remc folder/replay.dem.remc
+"$@" pack --profile light folder </dev/null >/dev/null
+cmp replay.dem folder/next.dem.partial
+[ ! -e folder/next.dem.partial.remc ]
+[ ! -e folder/notes.txt.remc ]
+echo "smoke: a folder packs its *.dem only, and a second run skips them" >&2
+
+"$@" pack --profile light - -o - <replay.dem >piped.remc 2>>reports
+cmp light.remc piped.remc
+"$@" unpack - -o - <piped.remc >piped.dem 2>>reports
+cmp replay.dem piped.dem
+echo "smoke: standard input and output carry archives and replays exactly" >&2
+
+mkdir removal
+cp replay.dem removal/replay.dem
+"$@" pack --profile light --remove-original removal </dev/null >/dev/null 2>>reports
+[ ! -e removal/replay.dem ]
+cmp light.remc removal/replay.dem.remc
+"$@" unpack --remove-archive removal </dev/null >/dev/null
+[ ! -e removal/replay.dem.remc ]
+cmp replay.dem removal/replay.dem
+echo "smoke: removing the input after a proven pack and unpack restores exactly" >&2
 
 for profile in light balanced max; do
   printf '%s  %s\n' "$(sha256 "$profile.remc")" "$profile.remc"

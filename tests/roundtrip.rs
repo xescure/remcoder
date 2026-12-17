@@ -1,6 +1,6 @@
-use std::fs;
+use std::fs::{self, File};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use made_up::{FramesMade, made_up_replay};
 use remcoder::archive::{CODEC, MAGIC, PackOptions, Packed, WRITTEN_BY, pack, unpack};
@@ -335,7 +335,15 @@ fn command_line_documents_itself() {
     for shell in ["bash", "zsh", "fish"] {
         documents.push(run(&["completions", shell]).stdout);
     }
-    let documented_everywhere = ["profile", "no-verify", "light", "balanced", "max"];
+    let documented_everywhere = [
+        "profile",
+        "no-verify",
+        "light",
+        "balanced",
+        "max",
+        "remove-original",
+        "replays",
+    ];
     let hidden_debugging_option = "--level";
     let hidden_debugging_option_as_fish_names_it = "-l level";
     for document in &documents {
@@ -348,6 +356,13 @@ fn command_line_documents_itself() {
                 && !plain.contains(hidden_debugging_option_as_fish_names_it),
             "{plain}"
         );
+    }
+    let unpack_page = fs::read_to_string(dir.join("pages/remcoder-unpack.1")).unwrap();
+    let mut unpack_documents = vec![unpack_page, run(&["unpack", "--help"]).stdout];
+    unpack_documents.extend(documents.into_iter().skip(2));
+    for document in &unpack_documents {
+        let plain = with_roff_hyphens_unescaped(document);
+        assert!(plain.contains("remove-archive"), "{plain}");
     }
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -480,7 +495,7 @@ fn files_with_no_command_are_packed_or_restored_beside_themselves() {
     let ran = run(&[&path("match.dem.remc"), &path("other.dem")]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(
-        ran.stdout.contains("2 files: 2 done, 0 failed"),
+        ran.stdout.contains("2 files: 2 done, 0 skipped, 0 failed"),
         "{}",
         ran.stdout
     );
@@ -600,11 +615,11 @@ fn command_line_works_through_many_files_and_reports_each() {
         "raw",
     ]);
     assert_eq!(ran.code, FAILED, "{}", ran.stderr);
-    assert!(ran.stderr.contains("is a directory; pass the files in it"));
+    assert!(ran.stderr.contains("no *.dem in"), "{}", ran.stderr);
     assert!(ran.stderr.contains("refusing to overwrite"));
     let archive = fs::read(path("out/a.dem.remc")).unwrap();
     let summary = format!(
-        "4 files: 1 done, 3 failed; read {} bytes, wrote {} bytes",
+        "3 files: 1 done, 0 skipped, 2 failed; read {} bytes, wrote {} bytes",
         replay.len(),
         archive.len()
     );
@@ -640,7 +655,7 @@ fn command_line_works_through_many_files_and_reports_each() {
         (&true.into(), &false.into())
     );
     assert_eq!(lines[1]["exit_code"], FAILED);
-    assert!(ran.stderr.contains("2 files: 1 done, 1 failed"));
+    assert!(ran.stderr.contains("2 files: 1 done, 0 skipped, 1 failed"));
 
     let mut bad = fs::read(path("out/a.dem.remc")).unwrap();
     let middle = bad.len() / 2;
@@ -659,7 +674,7 @@ fn command_line_works_through_many_files_and_reports_each() {
     assert_eq!(fs::read(path("restored/a.dem")).unwrap(), replay);
     let ran = run(&["verify", &path("out/a.dem.remc"), &path("out/b.dem.remc")]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(ran.stdout.contains("2 files: 2 done, 0 failed"));
+    assert!(ran.stdout.contains("2 files: 2 done, 0 skipped, 0 failed"));
     assert_eq!(
         run(&["verify", &path("out/a.dem.remc"), &path("bad.remc")]).code,
         DAMAGED_OR_NOT_AN_ARCHIVE
@@ -679,6 +694,549 @@ fn command_line_works_through_many_files_and_reports_each() {
     assert_eq!(ran.code, USAGE_ERROR, "{}", ran.stderr);
     assert!(!dir.join("x.remc").exists());
 
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
+    stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_folder_stands_for_the_replays_or_archives_directly_in_it() {
+    let (replay, _) = made_up_replay();
+    let shorter = &replay[..replay.len() / 2];
+    let (dir, path) = scratch("cli-folders");
+    fs::create_dir_all(path("replays/deeper")).unwrap();
+    fs::write(path("replays/b.dem"), &replay).unwrap();
+    fs::write(path("replays/a.dem"), shorter).unwrap();
+    fs::write(path("replays/c.dem.partial"), &replay).unwrap();
+    fs::write(path("replays/notes.txt"), b"notes").unwrap();
+    fs::write(path("replays/deeper/d.dem"), &replay).unwrap();
+    let packed = [
+        "a.dem",
+        "a.dem.remc",
+        "b.dem",
+        "b.dem.remc",
+        "c.dem.partial",
+        "deeper",
+        "notes.txt",
+    ];
+
+    let ran = run(&["pack", &path("replays"), "--level", "raw"]);
+    assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{}", ran.stdout);
+    let headers: Vec<&str> = ran
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("== "))
+        .collect();
+    let in_name_order = [
+        format!("== {}", path("replays/a.dem")),
+        format!("== {}", path("replays/b.dem")),
+    ];
+    assert_eq!(headers, in_name_order);
+    let last = ran.stdout.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("2 files: 2 done, 0 skipped, 0 failed; read "),
+        "{last}"
+    );
+    assert_eq!(listing(&dir.join("replays")), packed);
+    assert_eq!(listing(&dir.join("replays/deeper")), ["d.dem"]);
+    let archive_of_a = fs::read(path("replays/a.dem.remc")).unwrap();
+
+    let again = run(&["pack", &path("replays"), "--level", "raw"]);
+    assert_eq!((again.code, again.stderr.as_str()), (0, ""));
+    let skipped = format!(
+        "skipped {}: {} exists",
+        path("replays/a.dem"),
+        path("replays/a.dem.remc")
+    );
+    assert!(again.stdout.contains(&skipped), "{}", again.stdout);
+    assert!(
+        again
+            .stdout
+            .contains("2 files: 0 done, 2 skipped, 0 failed; read 0 bytes")
+    );
+    let as_json = run(&["pack", &path("replays"), "--json"]);
+    assert_eq!(as_json.code, 0, "{}", as_json.stderr);
+    let lines = json_lines(&as_json.stdout);
+    assert_eq!(lines.len(), 2, "{}", as_json.stdout);
+    for (line, name) in lines.iter().zip(["a.dem", "b.dem"]) {
+        assert_eq!(line["input"], path(&format!("replays/{name}")));
+        assert_eq!(
+            (&line["ok"], &line["skipped"]),
+            (&true.into(), &true.into())
+        );
+        assert_eq!(line["output"], path(&format!("replays/{name}.remc")));
+    }
+    assert!(
+        as_json
+            .stderr
+            .contains("2 files: 0 done, 2 skipped, 0 failed")
+    );
+    assert_eq!(fs::read(path("replays/a.dem.remc")).unwrap(), archive_of_a);
+
+    let named_on_the_command_line = run(&["pack", &path("replays/a.dem")]);
+    assert_eq!(named_on_the_command_line.code, OUTPUT_EXISTS);
+
+    let ran = run(&["unpack", &path("replays"), "--out-dir", &path("restored")]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(listing(&dir.join("restored")), ["a.dem", "b.dem"]);
+    assert_eq!(fs::read(path("restored/a.dem")).unwrap(), shorter);
+    assert_eq!(fs::read(path("restored/b.dem")).unwrap(), replay);
+    let originals_beside = run(&["unpack", &path("replays")]);
+    assert_eq!(originals_beside.code, 0, "{}", originals_beside.stderr);
+    assert!(
+        originals_beside
+            .stdout
+            .contains("2 files: 0 done, 2 skipped, 0 failed")
+    );
+    let ran = run(&["verify", &path("replays")]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stdout.contains("2 files: 2 done, 0 skipped, 0 failed"));
+    let ran = run(&["info", &path("replays"), "--json"]);
+    assert_eq!(json_lines(&ran.stdout).len(), 2, "{}", ran.stdout);
+
+    fs::remove_file(path("replays/b.dem.remc")).unwrap();
+    let bare = run(&[&path("replays")]);
+    assert_eq!(bare.code, 0, "{}", bare.stderr);
+    assert!(
+        bare.stdout.contains("2 files: 1 done, 1 skipped, 0 failed"),
+        "{}",
+        bare.stdout
+    );
+    assert!(bare.stdout.contains("profile   balanced"));
+    assert_eq!(listing(&dir.join("replays")), packed);
+    assert_eq!(run(&["verify", &path("replays/b.dem.remc")]).code, 0);
+    assert_eq!(run(&[&path("replays")]).code, 0);
+
+    for (command, output) in [("pack", "x.remc"), ("unpack", "x.dem")] {
+        let ran = run(&[command, &path("replays"), "-o", &path(output)]);
+        assert_eq!(ran.code, USAGE_ERROR, "{command}");
+        assert!(
+            ran.stderr.contains("use --out-dir with a folder"),
+            "{}",
+            ran.stderr
+        );
+    }
+    let empty = run(&["verify", &path("replays/deeper")]);
+    assert_eq!(empty.code, 0, "{}", empty.stderr);
+    assert!(empty.stderr.contains("no *.remc in"), "{}", empty.stderr);
+
+    assert_eq!(fs::read(path("replays/c.dem.partial")).unwrap(), replay);
+    assert_eq!(fs::read(path("replays/notes.txt")).unwrap(), b"notes");
+    assert_eq!(listing(&dir.join("replays")), packed);
+    assert_eq!(listing(&dir.join("replays/deeper")), ["d.dem"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_input_is_removed_only_once_its_output_is_proven() {
+    let (replay, _) = made_up_replay();
+    let shorter = &replay[..replay.len() / 2];
+    let (dir, path) = scratch("cli-remove");
+    fs::create_dir(path("replays")).unwrap();
+    fs::write(path("replays/a.dem"), shorter).unwrap();
+    fs::write(path("replays/b.dem"), &replay).unwrap();
+    fs::write(path("replays/b.dem.remc"), b"already here").unwrap();
+    fs::write(path("replays/c.dem.partial"), &replay).unwrap();
+
+    let ran = run(&[
+        "pack",
+        &path("replays"),
+        "--remove-original",
+        "--level",
+        "raw",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stderr.matches("warning:").count(), 1, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains(&format!("readable by remcoder {WRITTEN_BY}"))
+    );
+    assert!(
+        ran.stdout
+            .contains(&format!("removed {}\n", path("replays/a.dem")))
+    );
+    assert!(
+        ran.stdout.contains("2 files: 1 done, 1 skipped, 0 failed")
+            && ran.stdout.contains("; removed 1, kept 1"),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(
+        listing(&dir.join("replays")),
+        ["a.dem.remc", "b.dem", "b.dem.remc", "c.dem.partial"]
+    );
+    assert_eq!(run(&["verify", &path("replays/a.dem.remc")]).code, 0);
+
+    let ran = run(&[
+        "unpack",
+        &path("replays/a.dem.remc"),
+        "--remove-archive",
+        "--json",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(report["input_removed"], true);
+    assert_eq!(fs::read(path("replays/a.dem")).unwrap(), shorter);
+    assert!(!dir.join("replays/a.dem.remc").exists());
+
+    fs::remove_file(path("replays/b.dem.remc")).unwrap();
+    let ran = run(&[
+        "pack",
+        &path("replays/b.dem"),
+        "--remove-original",
+        "--json",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(
+        (&report["input_removed"], &report["verified"]),
+        (&true.into(), &true.into())
+    );
+    let unpack_into_restored = [
+        "unpack",
+        &path("replays/b.dem.remc"),
+        "-o",
+        &path("restored/b.dem"),
+        "--remove-archive",
+    ];
+    let into_a_missing_folder = run(&unpack_into_restored);
+    assert_eq!(
+        into_a_missing_folder.code, FAILED,
+        "{}",
+        into_a_missing_folder.stderr
+    );
+    assert!(dir.join("replays/b.dem.remc").exists());
+    fs::create_dir(path("restored")).unwrap();
+    let ran = run(&unpack_into_restored);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(fs::read(path("restored/b.dem")).unwrap(), replay);
+    assert_eq!(listing(&dir.join("replays")), ["a.dem", "c.dem.partial"]);
+
+    assert_eq!(
+        run(&["pack", &path("replays/a.dem"), "-o", &path("a.remc")]).code,
+        0
+    );
+    let mut damaged = fs::read(path("a.remc")).unwrap();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    fs::write(path("damaged.remc"), &damaged).unwrap();
+    let ran = run(&[
+        "unpack",
+        &path("damaged.remc"),
+        "--remove-archive",
+        "--json",
+    ]);
+    assert_eq!(ran.code, DAMAGED_OR_NOT_AN_ARCHIVE, "{}", ran.stderr);
+    let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(
+        (&report["ok"], &report["input_removed"]),
+        (&false.into(), &false.into())
+    );
+    assert_eq!(fs::read(path("damaged.remc")).unwrap(), damaged);
+
+    let refused: [&[&str]; 5] = [
+        &[
+            "pack",
+            &path("replays/a.dem"),
+            "--remove-original",
+            "--no-verify",
+        ],
+        &["pack", "-", "-o", &path("x.remc"), "--remove-original"],
+        &[
+            "pack",
+            &path("replays/a.dem"),
+            "-o",
+            "-",
+            "--remove-original",
+        ],
+        &["unpack", "-", "-o", &path("x.dem"), "--remove-archive"],
+        &[&path("replays/a.dem"), "--remove-original"],
+    ];
+    for args in refused {
+        let ran = run_reading(&path("a.remc"), args);
+        assert_eq!(ran.code, USAGE_ERROR, "{args:?}: {}", ran.stderr);
+    }
+    assert_eq!(fs::read(path("replays/a.dem")).unwrap(), shorter);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_input_that_cannot_be_removed_is_kept_with_a_warning_and_exit_1() {
+    use std::os::unix::fs::PermissionsExt;
+    let (replay, _) = made_up_replay();
+    let (dir, path) = scratch("cli-remove-denied");
+    fs::create_dir(path("locked")).unwrap();
+    fs::write(path("locked/match.dem"), &replay).unwrap();
+    fs::set_permissions(path("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    let permissions_hold = File::create(path("locked/probe")).is_err();
+    if permissions_hold {
+        let ran = run(&[
+            "pack",
+            &path("locked/match.dem"),
+            "--out-dir",
+            &path("out"),
+            "--remove-original",
+            "--level",
+            "raw",
+            "--json",
+        ]);
+        assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+        assert!(
+            ran.stderr.contains("was kept, removing it failed"),
+            "{}",
+            ran.stderr
+        );
+        let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+        assert_eq!(
+            (&report["ok"], &report["input_removed"]),
+            (&true.into(), &false.into())
+        );
+        assert!(report["removal_error"].is_string());
+        assert_eq!(fs::read(path("locked/match.dem")).unwrap(), replay);
+        assert_eq!(run(&["verify", &path("out/match.dem.remc")]).code, 0);
+    } else {
+        eprintln!("skipped: permissions do not hold for this user");
+    }
+    fs::set_permissions(path("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn run_at_home(home: &str, args: &[&str]) -> Ran {
+    let out = Command::new(env!("CARGO_BIN_EXE_remcoder"))
+        .args(args)
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    Ran {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_replays_flag_finds_the_game_folder_through_steam() {
+    let (replay, _) = made_up_replay();
+    let (dir, path) = scratch("cli-steam");
+    let steam = dir.join("home/.local/share/Steam");
+    let library = dir.join("games");
+    let replays = library.join("steamapps/common/Deadlock/game/citadel/replays");
+    fs::create_dir_all(steam.join("steamapps")).unwrap();
+    fs::create_dir_all(&replays).unwrap();
+    let vdf = format!(
+        "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+        steam.display(),
+        library.display()
+    );
+    fs::write(steam.join("steamapps/libraryfolders.vdf"), vdf).unwrap();
+    fs::write(library.join("steamapps/appmanifest_1422450.acf"), "").unwrap();
+    fs::write(replays.join("match.dem"), &replay).unwrap();
+    fs::write(replays.join("next.dem.partial"), &replay).unwrap();
+    let home = path("home");
+    let found = format!("Deadlock replays: {}\n", replays.display());
+
+    let ran = run_at_home(&home, &["pack", "--replays", "--level", "raw"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stderr.starts_with(&found), "{}", ran.stderr);
+    assert!(replays.join("match.dem.remc").is_file());
+    let again = run_at_home(&home, &["pack", "--replays"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert!(again.stdout.starts_with("skipped "), "{}", again.stdout);
+    for command in ["verify", "info", "unpack"] {
+        let ran = run_at_home(&home, &[command, "--replays", "--json"]);
+        assert_eq!(ran.code, 0, "{command}: {}", ran.stderr);
+        assert_eq!(
+            json_lines(&ran.stdout).len(),
+            1,
+            "{command}: {}",
+            ran.stdout
+        );
+    }
+    let named_too = run_at_home(&home, &["verify", "--replays", &path("games")]);
+    assert_eq!(named_too.code, USAGE_ERROR, "{}", named_too.stderr);
+    let one_output = run_at_home(&home, &["pack", "--replays", "-o", &path("x.remc")]);
+    assert_eq!(one_output.code, USAGE_ERROR, "{}", one_output.stderr);
+    assert!(!found.is_empty() && !dir.join("x.remc").exists());
+
+    fs::create_dir(path("empty")).unwrap();
+    let not_found = run_at_home(&path("empty"), &["verify", "--replays"]);
+    assert_eq!(not_found.code, FAILED, "{}", not_found.stderr);
+    assert!(
+        not_found
+            .stderr
+            .contains("the Deadlock replays folder was not found. Looked for:"),
+        "{}",
+        not_found.stderr
+    );
+    for steam_folder in [
+        ".local/share/Steam",
+        ".steam/steam",
+        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ] {
+        let vdf = format!(
+            "{}/{steam_folder}/steamapps/libraryfolders.vdf",
+            path("empty")
+        );
+        assert!(
+            not_found.stderr.contains(&vdf),
+            "{vdf} in {}",
+            not_found.stderr
+        );
+    }
+    let no_arguments_off_a_terminal = run_at_home(&home, &[]);
+    assert_eq!(no_arguments_off_a_terminal.code, USAGE_ERROR);
+    assert!(no_arguments_off_a_terminal.stderr.contains("Usage"));
+    assert_eq!(
+        listing(&replays),
+        ["match.dem", "match.dem.remc", "next.dem.partial"]
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+struct RanWithData {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+fn run_reading(standard_input: &str, args: &[&str]) -> RanWithData {
+    let out = Command::new(env!("CARGO_BIN_EXE_remcoder"))
+        .args(args)
+        .stdin(File::open(standard_input).unwrap())
+        .output()
+        .unwrap();
+    RanWithData {
+        code: out.status.code().unwrap(),
+        stdout: out.stdout,
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+#[test]
+fn a_dash_reads_standard_input_and_writes_standard_output() {
+    let (replay, _) = made_up_replay();
+    let (dir, path) = scratch("cli-pipes");
+    fs::write(path("match.dem"), &replay).unwrap();
+    assert_eq!(run(&["pack", &path("match.dem"), "--level", "raw"]).code, 0);
+    let by_file = fs::read(path("match.dem.remc")).unwrap();
+    let raw = ["--level", "raw"];
+
+    let piped = run_reading(
+        &path("match.dem"),
+        &["pack", "-", "-o", "-", raw[0], raw[1]],
+    );
+    assert_eq!(piped.code, 0, "{}", piped.stderr);
+    assert!(
+        piped.stdout == by_file,
+        "the archive through the pipe differs"
+    );
+    assert!(
+        piped.stderr.contains("wrote standard output"),
+        "{}",
+        piped.stderr
+    );
+    let without_output = run_reading(&path("match.dem"), &["pack", "-", raw[0], raw[1]]);
+    assert!(without_output.code == 0 && without_output.stdout == by_file);
+    let file_to_pipe = run_reading(
+        &path("match.dem"),
+        &["pack", &path("match.dem"), "-o", "-", raw[0], raw[1]],
+    );
+    assert!(file_to_pipe.code == 0 && file_to_pipe.stdout == by_file);
+    let pipe_to_file = run_reading(
+        &path("match.dem"),
+        &[
+            "pack",
+            "-",
+            "-o",
+            &path("piped.remc"),
+            "--json",
+            raw[0],
+            raw[1],
+        ],
+    );
+    assert_eq!(pipe_to_file.code, 0, "{}", pipe_to_file.stderr);
+    assert_eq!(fs::read(path("piped.remc")).unwrap(), by_file);
+    let report: serde_json::Value = serde_json::from_slice(&pipe_to_file.stdout).unwrap();
+    assert_eq!(
+        (&report["input"], &report["output"]),
+        (&"-".into(), &path("piped.remc").into())
+    );
+
+    let restored = run_reading(&path("match.dem.remc"), &["unpack", "-", "-o", "-"]);
+    assert_eq!(restored.code, 0, "{}", restored.stderr);
+    assert!(
+        restored.stdout == replay,
+        "the replay through the pipe differs"
+    );
+    assert!(restored.stderr.contains("restored"), "{}", restored.stderr);
+    let without_output = run_reading(&path("match.dem.remc"), &["unpack", "-"]);
+    assert!(without_output.code == 0 && without_output.stdout == replay);
+    let to_file = run_reading(
+        &path("match.dem.remc"),
+        &["unpack", "-", "-o", &path("r.dem")],
+    );
+    assert_eq!(to_file.code, 0, "{}", to_file.stderr);
+    assert_eq!(fs::read(path("r.dem")).unwrap(), replay);
+    let verified = run_reading(&path("match.dem.remc"), &["verify", "-"]);
+    assert_eq!(verified.code, 0, "{}", verified.stderr);
+    assert!(verified.stdout.starts_with(b"ok: restores to"));
+    let info = run_reading(&path("match.dem.remc"), &["info", "-", "--json"]);
+    let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(
+        (&info["input"], &info["level"]),
+        (&"-".into(), &"raw".into())
+    );
+    let not_an_archive = run_reading(&path("match.dem"), &["verify", "-"]);
+    assert_eq!(not_an_archive.code, DAMAGED_OR_NOT_AN_ARCHIVE);
+
+    let pack = Command::new(env!("CARGO_BIN_EXE_remcoder"))
+        .args(["pack", "-", "-o", "-", raw[0], raw[1]])
+        .stdin(File::open(path("match.dem")).unwrap())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut pack = pack.unwrap();
+    let unpack = Command::new(env!("CARGO_BIN_EXE_remcoder"))
+        .args(["unpack", "-", "-o", "-"])
+        .stdin(pack.stdout.take().unwrap())
+        .output()
+        .unwrap();
+    assert!(pack.wait().unwrap().success());
+    assert!(unpack.status.success() && unpack.stdout == replay);
+
+    fs::create_dir(path("folder")).unwrap();
+    let refused: [&[&str]; 8] = [
+        &["pack", "-", "-"],
+        &["pack", "-", &path("folder")],
+        &["pack", "-", "--out-dir", &path("out")],
+        &["pack", "-", "-o", "-", "--json"],
+        &["pack", &path("match.dem"), "-o", "-", "--json"],
+        &["unpack", "-", "--json"],
+        &["verify", "-", "-"],
+        &["-"],
+    ];
+    for args in refused {
+        let ran = run_reading(&path("match.dem"), args);
+        assert_eq!(ran.code, USAGE_ERROR, "{args:?}: {}", ran.stderr);
+        assert!(ran.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(
+        listing(&dir),
+        [
+            "folder",
+            "match.dem",
+            "match.dem.remc",
+            "piped.remc",
+            "r.dem"
+        ]
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 
