@@ -104,7 +104,7 @@ impl Level {
     }
 }
 
-pub type CodecFactory<'a> = &'a dyn Fn(Level) -> Option<Box<dyn FrameCodec>>;
+pub type CodecFactory<'a> = &'a (dyn Fn(Level) -> Option<Box<dyn FrameCodec>> + Sync);
 
 pub const BUILT_IN: CodecFactory<'static> = &codec_for;
 
