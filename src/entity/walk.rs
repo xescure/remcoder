@@ -110,11 +110,11 @@ impl WalkState {
         *groups.entry(name).or_insert(next)
     }
 
-    pub fn group_names(&self) -> Vec<(u32, &str)> {
-        let groups = &self.group_by_name_in_first_appearance_order;
-        let mut names: Vec<_> = groups.iter().map(|(n, &g)| (g, n.as_str())).collect();
-        names.sort_unstable();
-        names
+    pub fn group_name(&self, group: u32) -> Option<&str> {
+        self.group_by_name_in_first_appearance_order
+            .iter()
+            .find(|&(_, &g)| g == group)
+            .map(|(name, _)| name.as_str())
     }
 }
 

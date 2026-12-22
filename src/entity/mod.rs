@@ -375,10 +375,8 @@ impl Entities {
             None => self
                 .state
                 .walk
-                .group_names()
-                .into_iter()
-                .find(|&(g, _)| g == group)
-                .map_or_else(|| format!("group {group}"), |(_, name)| name.to_string()),
+                .group_name(group)
+                .map_or_else(|| format!("group {group}"), str::to_string),
         };
         let selector = match part & bits::SELECTOR {
             0 => "",
