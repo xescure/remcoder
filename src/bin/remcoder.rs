@@ -663,7 +663,10 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         verify: !no_verify,
         ..PackOptions::default()
     };
-    let items = items(with_the_replays_folder(files, game_folder)?, REPLAY_EXTENSION)?;
+    let items = items(
+        with_the_replays_folder(files, game_folder)?,
+        REPLAY_EXTENSION,
+    )?;
     let batch = Batch {
         json,
         report_to,
