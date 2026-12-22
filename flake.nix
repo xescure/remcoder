@@ -66,7 +66,7 @@
             inherit cargoArtifacts;
           };
 
-          crateRoots = "src/lib.rs src/bin/remcoder.rs tests/roundtrip.rs examples/made_up_replay.rs";
+          crateRoots = "src/lib.rs src/bin/remcoder/main.rs tests/roundtrip.rs examples/made_up_replay.rs";
 
           canRunWhatItBuilds = pkgs.stdenv.buildPlatform.canExecute hostPlatform;
 

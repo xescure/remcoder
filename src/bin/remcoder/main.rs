@@ -20,6 +20,9 @@ use remcoder::format::{CONTAINER_VERSION, KnownCodec};
 use remcoder::steam;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use text::{PackReport, info_text};
+
+mod text;
 
 const EXTENSION: &str = "remc";
 const REPLAY_EXTENSION: &str = "dem";
@@ -1332,7 +1335,7 @@ fn pack_one(
     Ok(Done {
         read: bytes.len() as u64,
         written: archive.len() as u64,
-        text: format!("{report}\nwrote {}\n", target.name()),
+        text: format!("{}\nwrote {}\n", PackReport(&report), target.name()),
         json: pack_json(input, target, &report),
         input_left,
     })
@@ -1688,51 +1691,6 @@ fn info_json(archive: &Input, info: &Info) -> Value {
         "layers": layers_json(&info.columns),
         "columns": columns_json(&info.columns, column_name),
     })
-}
-
-fn codecs_text(codecs: &[KnownCodec]) -> String {
-    codecs
-        .iter()
-        .map(|known| format!("codec     {}, {}\n", known.codec, known.name))
-        .collect()
-}
-
-fn info_text(info: &Info) -> String {
-    let verified = if info.verified {
-        "yes, restored and compared by pack"
-    } else {
-        "NO: packed with --no-verify; run verify before trusting it"
-    };
-    let mut text = format!(
-        "original  {:>12} bytes  sha256 {}\narchive   {:>12} bytes\nlevel     {}\nprofile   {}\nverified  {verified}\nformat    experimental, container version {}\nwritten   by version {}\n{}\n{:<26}{:>9}{:>13}{:>13}\n",
-        info.original,
-        hex(&info.sha256),
-        info.archive,
-        info.level.name(),
-        info.profile.name(),
-        info.container_version,
-        info.written_by,
-        codecs_text(&info.codecs),
-        "column",
-        "coding",
-        "raw bytes",
-        "coded bytes"
-    );
-    for column in &info.columns {
-        text.push_str(&format!(
-            "{:<26}{:>9}{:>13}{:>13}\n",
-            column_name(column.key),
-            column.coding.name(),
-            column.raw,
-            column.coded
-        ));
-    }
-    if info.columns.iter().any(|c| c.key.layer == Layer::Entity) {
-        text.push_str(
-            "\nEntity columns are named by number here: their names come from walking\nthe replay, which `pack` does and `info` does not.\n",
-        );
-    }
-    text
 }
 
 #[cfg(test)]

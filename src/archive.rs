@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fmt;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -271,128 +270,6 @@ impl Report {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn percent(n: u64, of: u64) -> f64 {
-    if of == 0 {
-        0.0
-    } else {
-        100.0 * n as f64 / of as f64
-    }
-}
-
-const LAYERS_SUMMED_IN_TEXT_REPORT: [Layer; 2] = [Layer::Message, Layer::Entity];
-
-impl fmt::Display for Report {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "original  {:>12} bytes  sha256 {}",
-            self.original,
-            hex(&self.sha256)
-        )?;
-        writeln!(
-            f,
-            "archive   {:>12} bytes  {:.2}% of original",
-            self.archive,
-            percent(self.archive, self.original)
-        )?;
-        writeln!(f, "level     {}", self.level.name())?;
-        writeln!(f, "profile   {}", self.profile.name())?;
-        for step in &self.stepped_down {
-            writeln!(f, "          not {}: {}", step.level.name(), step.reason)?;
-        }
-        writeln!(f)?;
-        writeln!(
-            f,
-            "{:<26}{:>13}{:>13}{:>14}",
-            "column", "raw bytes", "coded bytes", "% of archive"
-        )?;
-        let mut line = |name: &str, raw: Option<u64>, coded: u64| {
-            let raw = raw.map_or("-".to_string(), |r| r.to_string());
-            writeln!(
-                f,
-                "{name:<26}{raw:>13}{coded:>13}{:>14.3}",
-                percent(coded, self.archive)
-            )
-        };
-        for column in &self.columns {
-            if !LAYERS_SUMMED_IN_TEXT_REPORT.contains(&column.key.layer) {
-                line(
-                    &self.column_name(column.key),
-                    Some(column.raw),
-                    column.coded,
-                )?;
-            }
-        }
-        for layer in LAYERS_SUMMED_IN_TEXT_REPORT {
-            let count = self.columns.iter().filter(|c| c.key.layer == layer).count();
-            if count > 0 {
-                let (raw, coded) = self.layer(layer);
-                line(
-                    &format!("{} layer ({count} columns)", layer.name()),
-                    Some(raw),
-                    coded,
-                )?;
-            }
-        }
-        line("archive header", None, self.overhead())?;
-        let (raw, coded) = self.snappy_side();
-        line("snappy side info (sum)", Some(raw), coded)?;
-        writeln!(f)?;
-        let counts = &self.counts;
-        writeln!(
-            f,
-            "frames {}, of which snappy {}: recompressed exactly {}, rebuilt from side information {}, kept raw {}",
-            counts.frames,
-            counts.snappy_frames,
-            counts.snappy_recompressed,
-            counts.snappy_side_info,
-            counts.snappy_kept_raw
-        )?;
-        if self.tail() > 0 {
-            writeln!(
-                f,
-                "NOT UNDERSTOOD: {} bytes ({:.2}% of the file) are not complete frames and are stored as opaque tail",
-                self.tail(),
-                percent(self.tail(), self.original)
-            )?;
-        }
-        if counts.snappy_kept_raw > 0 {
-            writeln!(
-                f,
-                "NOT UNDERSTOOD: {} snappy frames ({} bytes) could not be taken apart and are stored compressed",
-                counts.snappy_kept_raw,
-                self.column(snappy::column::KEPT_RAW).0
-            )?;
-        }
-        if counts.codec_fallbacks > 0 {
-            writeln!(
-                f,
-                "NOT UNDERSTOOD: {} frame bodies were refused by the {} codec and are stored raw; the first: {}",
-                counts.codec_fallbacks,
-                self.level.name(),
-                counts
-                    .first_fallback
-                    .as_deref()
-                    .unwrap_or("no reason given")
-            )?;
-        }
-        if self.verified {
-            write!(
-                f,
-                "pack {:.1} s, verify {:.1} s",
-                self.pack_time.as_secs_f64(),
-                self.verify_time.as_secs_f64()
-            )
-        } else {
-            write!(
-                f,
-                "pack {:.1} s, NOT VERIFIED: run verify on the archive before trusting it",
-                self.pack_time.as_secs_f64()
-            )
-        }
-    }
 }
 
 fn write_into(
@@ -1053,9 +930,8 @@ mod tests {
             r.column(snappy::column::KEPT_RAW).0,
             BAD_SNAPPY.len() as u64
         );
-        let text = r.to_string();
-        assert!(text.contains("NOT UNDERSTOOD: 1 snappy frames"), "{text}");
-        assert!(text.contains("level     raw"), "{text}");
+        assert_eq!(r.counts.snappy_kept_raw, 1);
+        assert_eq!(r.level, Level::Raw);
     }
 
     #[test]
@@ -1074,7 +950,6 @@ mod tests {
         let r = round_trip_at_raw_level(&file[..file.len() - 2]);
         assert_eq!(r.counts.frames, 2);
         assert_eq!(r.tail(), 6);
-        assert!(r.to_string().contains("NOT UNDERSTOOD: 6 bytes"));
     }
 
     #[test]
@@ -1259,12 +1134,6 @@ mod tests {
                 assert_eq!(info.columns, report.columns);
                 assert_eq!(info.codecs, report.codecs);
                 assert_eq!(info.container_version, CONTAINER_VERSION);
-                let text = report.to_string();
-                assert!(
-                    text.contains(&format!("profile   {}", profile.name())),
-                    "{text}"
-                );
-                assert_eq!(text.contains("NOT VERIFIED"), !verify, "{text}");
             }
         }
         assert_eq!(Profile::default(), Profile::Balanced);
@@ -1707,11 +1576,6 @@ mod tests {
         assert_eq!(report.counts.codec_fallbacks, 2);
         let reason = report.counts.first_fallback.as_deref().unwrap();
         assert!(reason.contains("starts with !"), "{reason}");
-        assert!(
-            report
-                .to_string()
-                .contains("NOT UNDERSTOOD: 2 frame bodies")
-        );
         let three_bodies_taken_without_the_rubbish_of_refusals = 3 + 55 + 10;
         assert_eq!(
             report.column(WORDS).0,
@@ -1759,7 +1623,6 @@ mod tests {
             report.stepped_down[0].reason,
             LevelError::DoesNotRestore(UnpackError::WrongHash { .. })
         ));
-        assert!(report.to_string().contains("not entities: "));
     }
 
     #[test]

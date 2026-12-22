@@ -88,7 +88,12 @@ fn real_replays_in_the_directory_named_by_remcoder_replays_restore_exactly() {
         let file = fs::read(&path).unwrap();
         let Packed { archive, report } = pack(&file, &PackOptions::default()).unwrap();
         assert_eq!(unpack(&archive).unwrap(), file, "{}", path.display());
-        eprintln!("{}\n{report}\n", path.display());
+        eprintln!(
+            "{}: {} bytes, archive {} bytes",
+            path.display(),
+            report.original,
+            report.archive
+        );
         assert_eq!(report.tail(), 0, "{}", path.display());
         assert_eq!(report.counts.snappy_kept_raw, 0, "{}", path.display());
     }
