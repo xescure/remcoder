@@ -365,7 +365,7 @@ fn command_line_documents_itself() {
         "balanced",
         "max",
         "remove-original",
-        "replays",
+        "game-folder",
     ];
     let hidden_debugging_option = "--level";
     let hidden_debugging_option_as_fish_names_it = "-l level";
@@ -1096,7 +1096,7 @@ fn run_at_home(home: &str, args: &[&str]) -> Ran {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_replays_flag_finds_the_game_folder_through_steam() {
+fn the_game_folder_flag_finds_the_replays_folder_through_steam() {
     let (replay, _) = made_up_replay();
     let (dir, path) = scratch("cli-steam");
     let steam = dir.join("home/.local/share/Steam");
@@ -1116,15 +1116,15 @@ fn the_replays_flag_finds_the_game_folder_through_steam() {
     let home = path("home");
     let found = format!("Deadlock replays: {}\n", replays.display());
 
-    let ran = run_at_home(&home, &["pack", "--replays", "--level", "raw"]);
+    let ran = run_at_home(&home, &["pack", "--game-folder", "--level", "raw"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(ran.stderr.starts_with(&found), "{}", ran.stderr);
     assert!(replays.join("match.dem.remc").is_file());
-    let again = run_at_home(&home, &["pack", "--replays"]);
+    let again = run_at_home(&home, &["pack", "--game-folder"]);
     assert_eq!(again.code, 0, "{}", again.stderr);
     assert!(again.stdout.starts_with("skipped "), "{}", again.stdout);
     for command in ["verify", "info", "unpack"] {
-        let ran = run_at_home(&home, &[command, "--replays", "--json"]);
+        let ran = run_at_home(&home, &[command, "--game-folder", "--json"]);
         assert_eq!(ran.code, 0, "{command}: {}", ran.stderr);
         assert_eq!(
             json_lines(&ran.stdout).len(),
@@ -1133,14 +1133,14 @@ fn the_replays_flag_finds_the_game_folder_through_steam() {
             ran.stdout
         );
     }
-    let named_too = run_at_home(&home, &["verify", "--replays", &path("games")]);
+    let named_too = run_at_home(&home, &["verify", "--game-folder", &path("games")]);
     assert_eq!(named_too.code, USAGE_ERROR, "{}", named_too.stderr);
-    let one_output = run_at_home(&home, &["pack", "--replays", "-o", &path("x.remc")]);
+    let one_output = run_at_home(&home, &["pack", "--game-folder", "-o", &path("x.remc")]);
     assert_eq!(one_output.code, USAGE_ERROR, "{}", one_output.stderr);
     assert!(!found.is_empty() && !dir.join("x.remc").exists());
 
     fs::create_dir(path("empty")).unwrap();
-    let not_found = run_at_home(&path("empty"), &["verify", "--replays"]);
+    let not_found = run_at_home(&path("empty"), &["verify", "--game-folder"]);
     assert_eq!(not_found.code, FAILED, "{}", not_found.stderr);
     assert!(
         not_found

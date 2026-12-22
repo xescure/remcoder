@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 const EXTENSION: &str = "remc";
 const REPLAY_EXTENSION: &str = "dem";
 const STANDARD_STREAM: &str = "-";
-const REPLAYS_HELP: &str =
+const GAME_FOLDER_HELP: &str =
     "Work on the Deadlock replays folder, found through Steam, instead of naming a folder";
 const STANDARD_STREAMS_NEED_A_COMMAND: &str =
     "- stands for standard input only with pack, unpack, verify and info";
@@ -44,7 +44,7 @@ Examples:
   remcoder pack match.dem                    write match.dem.{EXTENSION}, print the size breakdown
   remcoder pack match.dem --profile light    faster, a larger archive
   remcoder pack replays --out-dir archives   pack each *.dem in the folder replays
-  remcoder pack --replays                    pack the replays in the game's replays folder
+  remcoder pack --game-folder                pack the replays in the game's replays folder
   remcoder verify archives                   restore each archive in memory and check, write nothing
   remcoder unpack match.dem.{EXTENSION} -o a.dem    restore the replay to a.dem
   remcoder pack - -o - < a.dem > a.{EXTENSION}      pack from standard input to standard output
@@ -61,8 +61,8 @@ Files with no command:
   Nothing else can be set this way: use the commands for that.
 
 The game's replays folder:
-  --replays on pack, unpack, verify and info stands for the Deadlock replays
-  folder. It is found through the Steam libraries listed in
+  --game-folder on pack, unpack, verify and info stands for the Deadlock
+  replays folder. It is found through the Steam libraries listed in
   steamapps/libraryfolders.vdf, in the library that has Deadlock installed.
 
 Several files and folders:
@@ -180,7 +180,7 @@ enum Command {
     )]
     Verify {
         #[arg(
-            required_unless_present = "replays",
+            required_unless_present = "game_folder",
             value_name = "ARCHIVE",
             help = format!(
                 "Archives to check, or folders to check each *.{EXTENSION} in. - reads one \
@@ -191,9 +191,9 @@ enum Command {
         #[arg(
             long,
             conflicts_with = "archives",
-            help = REPLAYS_HELP
+            help = GAME_FOLDER_HELP
         )]
-        replays: bool,
+        game_folder: bool,
         #[arg(
             long,
             help = "Print one JSON object per archive, one per line, instead of text"
@@ -209,7 +209,7 @@ enum Command {
     #[command(about = "Show what archives hold without restoring them")]
     Info {
         #[arg(
-            required_unless_present = "replays",
+            required_unless_present = "game_folder",
             value_name = "ARCHIVE",
             help = format!(
                 "Archives to describe, or folders to describe each *.{EXTENSION} in. - reads \
@@ -220,9 +220,9 @@ enum Command {
         #[arg(
             long,
             conflicts_with = "archives",
-            help = REPLAYS_HELP
+            help = GAME_FOLDER_HELP
         )]
-        replays: bool,
+        game_folder: bool,
         #[arg(
             long,
             help = "Print one JSON object per archive, one per line, instead of text"
@@ -247,7 +247,7 @@ enum Command {
 #[derive(Args)]
 struct PackArgs {
     #[arg(
-        required_unless_present = "replays",
+        required_unless_present = "game_folder",
         value_name = "FILE",
         help = "Files to pack, or folders to pack each *.dem in. - is standard input, read \
                 whole into memory, not streamed"
@@ -256,9 +256,9 @@ struct PackArgs {
     #[arg(
         long,
         conflicts_with = "files",
-        help = REPLAYS_HELP
+        help = GAME_FOLDER_HELP
     )]
-    replays: bool,
+    game_folder: bool,
     #[arg(
         long,
         value_enum,
@@ -328,7 +328,7 @@ struct PackArgs {
 #[derive(Args)]
 struct UnpackArgs {
     #[arg(
-        required_unless_present = "replays",
+        required_unless_present = "game_folder",
         value_name = "ARCHIVE",
         help = format!(
             "Archives to restore, or folders to restore each *.{EXTENSION} in. - is standard \
@@ -339,9 +339,9 @@ struct UnpackArgs {
     #[arg(
         long,
         conflicts_with = "archives",
-        help = REPLAYS_HELP
+        help = GAME_FOLDER_HELP
     )]
-    replays: bool,
+    game_folder: bool,
     #[arg(
         short,
         long,
@@ -575,22 +575,22 @@ fn run(cli: Cli) -> Result<Outcome> {
         Command::Unpack(arguments) => unpack(arguments),
         Command::Verify {
             archives,
-            replays,
+            game_folder,
             json,
             threads,
         } => {
             refuse_standard_input_misused(&archives);
             set_threads(threads)?;
-            let items = items(with_the_replays_folder(archives, replays)?, EXTENSION)?;
+            let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
             Batch::to_standard_output(json).each(&items, |item| verify_one(&item.input))
         }
         Command::Info {
             archives,
-            replays,
+            game_folder,
             json,
         } => {
             refuse_standard_input_misused(&archives);
-            let items = items(with_the_replays_folder(archives, replays)?, EXTENSION)?;
+            let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
             Batch::to_standard_output(json).each(&items, |item| info_one(&item.input))
         }
         Command::Completions { shell } => {
@@ -624,7 +624,7 @@ fn run(cli: Cli) -> Result<Outcome> {
 fn pack(arguments: PackArgs) -> Result<Outcome> {
     let PackArgs {
         files,
-        replays,
+        game_folder,
         profile,
         no_verify,
         remove_original,
@@ -634,7 +634,7 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         json,
         threads,
     } = arguments;
-    refuse_output_with_several_files_or_a_folder(&files, replays, output.as_deref(), "archive");
+    refuse_output_with_several_files_or_a_folder(&files, game_folder, output.as_deref(), "archive");
     let reads_standard_input = refuse_standard_input_misused(&files);
     let report_to = refuse_standard_output_misused(
         reads_standard_input,
@@ -663,7 +663,10 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         verify: !no_verify,
         ..PackOptions::default()
     };
-    let items = items(with_the_replays_folder(files, replays)?, REPLAY_EXTENSION)?;
+    let items = items(
+        with_the_replays_folder(files, game_folder)?,
+        REPLAY_EXTENSION,
+    )?;
     let batch = Batch {
         json,
         report_to,
@@ -678,14 +681,14 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
 fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
     let UnpackArgs {
         archives,
-        replays,
+        game_folder,
         output,
         out_dir,
         remove_archive,
         json,
         threads,
     } = arguments;
-    refuse_output_with_several_files_or_a_folder(&archives, replays, output.as_deref(), "file");
+    refuse_output_with_several_files_or_a_folder(&archives, game_folder, output.as_deref(), "file");
     let reads_standard_input = refuse_standard_input_misused(&archives);
     let report_to = refuse_standard_output_misused(
         reads_standard_input,
@@ -701,7 +704,7 @@ fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
         output.as_deref(),
     );
     set_threads(threads)?;
-    let items = items(with_the_replays_folder(archives, replays)?, EXTENSION)?;
+    let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
     let batch = Batch {
         json,
         report_to,
@@ -817,7 +820,7 @@ fn with_hidden_arguments_removed(cli: clap::Command) -> clap::Command {
 
 fn refuse_output_with_several_files_or_a_folder(
     inputs: &[PathBuf],
-    replays: bool,
+    game_folder: bool,
     output: Option<&Path>,
     what: &str,
 ) {
@@ -829,7 +832,7 @@ fn refuse_output_with_several_files_or_a_folder(
             "--output names one {what}; use --out-dir with several files"
         ));
     }
-    if replays || inputs.iter().any(|input| input.is_dir()) {
+    if game_folder || inputs.iter().any(|input| input.is_dir()) {
         usage_error(&format!(
             "--output names one {what}; use --out-dir with a folder"
         ));
@@ -879,8 +882,8 @@ fn files_in_folder(folder: &Path, extension: &str) -> Result<Vec<Item>> {
         .collect())
 }
 
-fn with_the_replays_folder(files: Vec<PathBuf>, replays: bool) -> Result<Vec<PathBuf>> {
-    if !replays {
+fn with_the_replays_folder(files: Vec<PathBuf>, game_folder: bool) -> Result<Vec<PathBuf>> {
+    if !game_folder {
         return Ok(files);
     }
     let folder = steam::deadlock_replays(&this_environment(), &steam::OnDisk)?;

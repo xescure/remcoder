@@ -219,17 +219,17 @@ case $platform in
 esac
 if [ -n "$platform" ]; then
   install_deadlock library
-  with_steam "$@" pack --replays </dev/null >/dev/null 2>steam.log
+  with_steam "$@" pack --game-folder </dev/null >/dev/null 2>steam.log
   tr -d '\r' <steam.log | grep -F -x -q "Deadlock replays: $expected" || {
     cat steam.log >&2
-    echo "smoke: --replays did not name $expected" >&2
+    echo "smoke: --game-folder did not name $expected" >&2
     exit 1
   }
   cmp balanced.remc "library/$replays_in_a_library/replay.dem.remc"
-  with_steam "$@" verify --replays </dev/null >/dev/null 2>>reports
-  echo "smoke: --replays finds the game in a second Steam library through the $platform Steam path and packs there" >&2
+  with_steam "$@" verify --game-folder </dev/null >/dev/null 2>>reports
+  echo "smoke: --game-folder finds the game in a second Steam library through the $platform Steam path and packs there" >&2
 else
-  echo "smoke: --replays skipped: no Steam path to point at on this platform" >&2
+  echo "smoke: --game-folder skipped: no Steam path to point at on this platform" >&2
 fi
 
 restored_golden=0
