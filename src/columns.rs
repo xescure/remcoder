@@ -433,6 +433,17 @@ impl ColumnStore {
         Ok(())
     }
 
+    pub fn push_ints(&mut self, key: ColumnKey, ints: IntBytes) -> Result<(), SplitError> {
+        match self.0.get(&key) {
+            None if ints.is_empty() => {}
+            None => {
+                self.0.insert(key, Stored::Ints(ints));
+            }
+            Some(_) => self.ints_mut(key)?.extend(ints.iter()),
+        }
+        Ok(())
+    }
+
     pub fn append(&mut self, more: Columns) -> Result<(), SplitError> {
         for (key, column) in more.0 {
             match column {
@@ -487,6 +498,9 @@ impl From<&ColumnStore> for Columns {
 pub trait ColumnWriter {
     fn push_int(&mut self, key: ColumnKey, value: u64) -> Result<(), SplitError>;
     fn push_bytes(&mut self, key: ColumnKey, bytes: &[u8]) -> Result<(), SplitError>;
+    fn push_ints(&mut self, key: ColumnKey, ints: IntBytes) -> Result<(), SplitError> {
+        ints.iter().try_for_each(|value| self.push_int(key, value))
+    }
 }
 
 impl ColumnWriter for Columns {
@@ -506,6 +520,10 @@ impl ColumnWriter for ColumnStore {
 
     fn push_bytes(&mut self, key: ColumnKey, bytes: &[u8]) -> Result<(), SplitError> {
         ColumnStore::push_bytes(self, key, bytes)
+    }
+
+    fn push_ints(&mut self, key: ColumnKey, ints: IntBytes) -> Result<(), SplitError> {
+        ColumnStore::push_ints(self, key, ints)
     }
 }
 
@@ -910,6 +928,28 @@ mod tests {
         empty.push_bytes(ABSENT, b"").unwrap();
         store.append(empty).unwrap();
         assert_eq!(store.get(&ABSENT), Some(&Stored::Bytes(Vec::new())));
+    }
+
+    #[test]
+    fn ints_pushed_at_once_are_stored_as_if_pushed_one_by_one() {
+        let values = [3, 0, u64::MAX, 300];
+        let at_once: IntBytes = values.into_iter().collect();
+        let mut one_by_one = ColumnStore::from(sample());
+        let mut together = ColumnStore::from(sample());
+        let mut plain = sample();
+        for key in [INTS, ABSENT] {
+            for value in values {
+                one_by_one.push_int(key, value).unwrap();
+            }
+            ColumnWriter::push_ints(&mut together, key, at_once.clone()).unwrap();
+            ColumnWriter::push_ints(&mut plain, key, at_once.clone()).unwrap();
+        }
+        assert_eq!(together, one_by_one);
+        assert_eq!(Columns::from(&together), plain);
+        together.push_ints(BYTES, IntBytes::default()).unwrap_err();
+        let nothing = ColumnKey::new(Layer::Entity, 100);
+        together.push_ints(nothing, IntBytes::default()).unwrap();
+        assert_eq!(together, one_by_one);
     }
 
     #[test]

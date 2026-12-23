@@ -1124,6 +1124,29 @@ mod tests {
         assert_eq!(one, on(7));
     }
 
+    #[test]
+    fn packs_sharing_one_pool_give_the_archives_of_packs_one_at_a_time() {
+        let (every_kind, words) = (frames_of_every_kind(), words());
+        let files = [&every_kind[..], &words, &every_kind[..every_kind.len() - 3]];
+        let options = PackOptions::default();
+        let one_at_a_time: Vec<Vec<u8>> = files
+            .iter()
+            .map(|file| pack(file, &options).unwrap().archive)
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let together: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let lanes: Vec<_> = files
+                .iter()
+                .map(|file| scope.spawn(|| pool.install(|| pack(file, &options).unwrap().archive)))
+                .collect();
+            lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
+        });
+        assert_eq!(together, one_at_a_time);
+    }
+
     fn payloads(archive: &[u8]) -> Vec<(u8, Range<usize>)> {
         let mut rest = &archive[MAGIC.len() + 1..];
         std::iter::from_fn(|| {
