@@ -133,18 +133,24 @@ while [ "$bucket" -lt "$count" ]; do
     [ "$(dd if=replay.dem bs=7 count=1 2>/dev/null)" = PBDEMS2 ] || { rm replay.dem; skip "not a PBDEMS2 replay"; continue; }
 
     for profile in $profiles; do
-      if ! "$@" pack --json --profile "$profile" -o "$profile.remc" replay.dem </dev/null >"$profile.json"; then
+      if ! "$@" pack --verify --json --profile "$profile" -o "$profile.remc" replay.dem </dev/null >"$profile.json"; then
         fail "pack exited with an error"
         rm -f "$profile.remc" "$profile.json"
         continue
       fi
-      report=$(jq -r '"\(.level) \(.stepped_down | length) \(.original_bytes) \(.archive_bytes) \(.seconds.pack)"' "$profile.json") ||
-        report="unreadable 1 0 1 0"
-      read -r level steps original archived pack_seconds <<EOF
+      report=$(jq -r '"\(.level) \(.stepped_down | length) \(.original_bytes) \(.archive_bytes) \(.seconds.pack) \(.verified)"' "$profile.json") ||
+        report="unreadable 1 0 1 0 false"
+      read -r level steps original archived pack_seconds verified <<EOF
 $report
 EOF
       if [ "$level" != entities ] || [ "$steps" != 0 ]; then
         fail "packed at level $level, not entities; stepped down: $(jq -c .stepped_down "$profile.json")"
+      elif [ "$verified" != true ]; then
+        fail "packed with --verify but not marked as verified"
+      elif ! "$@" pack --profile "$profile" -o "$profile-unchecked.remc" replay.dem </dev/null >/dev/null; then
+        fail "pack without --verify exited with an error"
+      elif ! "$@" verify "$profile-unchecked.remc" </dev/null >/dev/null; then
+        fail "the archive packed without --verify does not verify"
       elif ! "$@" unpack -o "$profile.dem" "$profile.remc" </dev/null >/dev/null; then
         fail "unpack exited with an error"
       elif ! cmp -s replay.dem "$profile.dem"; then
@@ -152,7 +158,7 @@ EOF
       else
         echo "real-replays: match $id ($((seconds / 60)) min) $profile: replay $original, Valve's $downloaded, archive $archived bytes; $(ratio "$original" "$archived")x the replay, $(ratio "$downloaded" "$archived")x Valve's; packed in ${pack_seconds%.*} s; restores exactly at level $level"
       fi
-      rm -f "$profile.remc" "$profile.dem" "$profile.json"
+      rm -f "$profile.remc" "$profile-unchecked.remc" "$profile.dem" "$profile.json"
     done
     rm replay.dem
     tested=$((tested + 1))

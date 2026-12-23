@@ -143,8 +143,8 @@ fn examples() -> String {
 {}
 {examples}
 {}
-  An archive is restored and any other file packed with the balanced profile
-  and checked, next to the input. A folder packs each *.{REPLAY_EXTENSION} in it that has no
+  An archive is restored and any other file packed with the balanced profile,
+  next to the input. A folder packs each *.{REPLAY_EXTENSION} in it that has no
   archive yet. With nothing named, on a terminal, the Deadlock replays folder
   is found through Steam and packed after asking.
 
@@ -198,6 +198,7 @@ is proven to restore it.",
             ("remcoder pack match.dem --profile max", ""),
             ("remcoder pack *.dem --out-dir archives", ""),
             ("remcoder pack replays --details", ""),
+            ("remcoder pack match.dem --verify", ""),
             ("remcoder pack match.dem --json --threads 2", ""),
             (
                 &format!("remcoder pack - -o - < match.dem > match.dem.{EXTENSION}"),
@@ -254,8 +255,8 @@ fn verify_examples() -> String {
 struct Cli {
     #[arg(
         value_name = "FILE",
-        help = "Files to restore if they are archives, or else to pack with the balanced profile \
-                and check. Each output goes next to its file. A folder packs each *.dem in it \
+        help = "Files to restore if they are archives, or else to pack with the balanced \
+                profile. Each output goes next to its file. A folder packs each *.dem in it \
                 that has no archive yet. With no FILE, on a terminal: find the Deadlock replays \
                 folder through Steam, ask, then pack it like a folder"
     )]
@@ -284,10 +285,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(
-        about = "Pack files, restore each archive in memory and compare; write an archive only if \
-                 it gives its input back",
-        long_about = "Pack files, restore each archive in memory and compare; write an archive \
-                      only if it gives its input back.\n\n\
+        about = "Pack files into archives; with --verify, write an archive only once it is \
+                 restored in memory and gives its input back",
+        long_about = "Pack files into archives; with --verify, write an archive only once it is \
+                      restored in memory and gives its input back. Without it, run remcoder \
+                      verify on the archives later.\n\n\
                       Any file can be packed. What is not understood as a replay is stored as \
                       it is, and --details says how much that was. The input is only read and \
                       never changed; it is removed only with --remove-original, once the \
@@ -397,17 +399,15 @@ struct PackArgs {
     profile: ProfileArg,
     #[arg(
         long,
-        help = "Do not restore and compare the archive before writing it. Faster, but nothing \
-                has checked the archive: it is marked as not verified, and `remcoder verify` \
-                should be run on it before it is trusted"
+        help = "Restore the archive in memory and compare it with the input before finishing"
     )]
-    no_verify: bool,
+    verify: bool,
     #[arg(
         long,
-        conflicts_with = "no_verify",
-        help = "Remove each original once its archive is on disk under its final name, read \
-                back and proven to restore it to the same size and SHA-256. A file that fails \
-                or is skipped keeps its original. Not with --no-verify or -"
+        help = "Verify each archive first, as --verify does, whatever else is given; then remove \
+                its original once the archive is on disk under its final name, read back and \
+                proven to restore it to the same size and SHA-256. A file that fails or is \
+                skipped keeps its original. Not with -"
     )]
     remove_original: bool,
     #[arg(
@@ -924,7 +924,7 @@ fn pack(arguments: PackArgs, output_look: Output) -> Result<Outcome> {
         files,
         game_folder,
         profile,
-        no_verify,
+        verify,
         remove_original,
         output,
         out_dir,
@@ -959,7 +959,7 @@ fn pack(arguments: PackArgs, output_look: Output) -> Result<Outcome> {
     let options = PackOptions {
         level: level.into(),
         profile: profile.into(),
-        verify: !no_verify,
+        verify: verify || remove_original,
         ..PackOptions::default()
     };
     let items = items(

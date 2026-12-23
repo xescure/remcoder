@@ -280,6 +280,7 @@ fn command_line_reports_sizes_as_json_and_is_the_same_at_any_thread_count() {
         "--json",
         "--threads",
         "1",
+        "--verify",
     ]);
     assert_eq!((ran.code, ran.stderr.as_str()), (0, ""));
     let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
@@ -363,6 +364,7 @@ fn command_line_reports_sizes_as_json_and_is_the_same_at_any_thread_count() {
         &path("five.remc"),
         "--threads",
         "5",
+        "--verify",
     ]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(fs::read(path("five.remc")).unwrap(), archive);
@@ -424,7 +426,7 @@ fn command_line_documents_itself() {
     }
     let documented_everywhere = [
         "profile",
-        "no-verify",
+        "verify",
         "light",
         "balanced",
         "max",
@@ -497,6 +499,7 @@ fn every_profile_restores_and_is_the_same_at_any_thread_count() {
                 "-o",
                 &name,
                 "--json",
+                "--verify",
             ]);
             assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{profile}");
             let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
@@ -531,13 +534,13 @@ fn an_archive_packed_without_the_check_says_so_and_still_verifies() {
     let (replay, _) = made_up_replay();
     let (dir, path) = scratch("cli-no-verify");
     fs::write(path("match.dem"), &replay).unwrap();
-    let ran = run(&["pack", &path("match.dem"), "--no-verify"]);
+    let ran = run(&["pack", &path("match.dem")]);
     assert_eq!((ran.code, ran.stderr.as_str()), (0, ""));
-    assert!(ran.stdout.contains("not checked"), "{}", ran.stdout);
+    assert_eq!(ran.stdout.lines().count(), 1, "{}", ran.stdout);
+    assert!(!ran.stdout.contains("exact"), "{}", ran.stdout);
     let ran = run(&[
         "pack",
         &path("match.dem"),
-        "--no-verify",
         "--json",
         "-o",
         &path("json.remc"),
@@ -550,7 +553,7 @@ fn an_archive_packed_without_the_check_says_so_and_still_verifies() {
 
     let ran = run(&["info", &path("match.dem.remc")]);
     assert!(
-        ran.stdout.contains("no: packed with --no-verify"),
+        ran.stdout.contains("no: packed without --verify"),
         "{}",
         ran.stdout
     );
@@ -560,8 +563,20 @@ fn an_archive_packed_without_the_check_says_so_and_still_verifies() {
     let ran = run(&["verify", &path("match.dem.remc")]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
 
-    let ran = run(&["pack", &path("match.dem"), "-o", &path("checked.remc")]);
+    let ran = run(&[
+        "pack",
+        &path("match.dem"),
+        "-o",
+        &path("checked.remc"),
+        "--verify",
+    ]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stdout.trim_end().ends_with("exact"), "{}", ran.stdout);
+    let ran = run(&["info", &path("checked.remc"), "--json"]);
+    let info: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(info["verified"], true);
+    let removed_option = run(&["pack", &path("match.dem"), "--no-verify"]);
+    assert_eq!(removed_option.code, USAGE_ERROR);
     let checked = fs::read(path("checked.remc")).unwrap();
     let differ: Vec<usize> = (0..checked.len())
         .filter(|&i| checked[i] != unchecked[i])
@@ -582,14 +597,13 @@ fn files_with_no_command_are_packed_or_restored_beside_themselves() {
     let ran = run(&[&path("match.dem")]);
     assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{}", ran.stdout);
     assert_eq!(ran.stdout.lines().count(), 1, "{}", ran.stdout);
-    assert!(ran.stdout.contains("exact"), "{}", ran.stdout);
-    assert!(!ran.stdout.contains("not checked"));
+    assert!(!ran.stdout.contains("exact"), "{}", ran.stdout);
     let archive = fs::read(path("match.dem.remc")).unwrap();
     let ran = run(&["info", &path("match.dem.remc"), "--json"]);
     let info: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
     assert_eq!(
         (&info["profile"], &info["verified"]),
-        (&"balanced".into(), &true.into())
+        (&"balanced".into(), &false.into())
     );
 
     let ran = run(&[&path("match.dem")]);
@@ -1074,7 +1088,7 @@ fn a_folder_stands_for_the_replays_or_archives_directly_in_it() {
         "{}",
         bare.stdout
     );
-    assert!(bare.stdout.contains("exact"));
+    assert!(!bare.stdout.contains("exact"), "{}", bare.stdout);
     assert_eq!(listing(&dir.join("replays")), packed);
     assert_eq!(run(&["verify", &path("replays/b.dem.remc")]).code, 0);
     assert_eq!(run(&[&path("replays")]).code, 0);
@@ -1208,13 +1222,7 @@ fn an_input_is_removed_only_once_its_output_is_proven() {
     );
     assert_eq!(fs::read(path("damaged.remc")).unwrap(), damaged);
 
-    let refused: [&[&str]; 5] = [
-        &[
-            "pack",
-            &path("replays/a.dem"),
-            "--remove-original",
-            "--no-verify",
-        ],
+    let refused: [&[&str]; 4] = [
         &["pack", "-", "-o", &path("x.remc"), "--remove-original"],
         &[
             "pack",
@@ -1411,7 +1419,7 @@ fn a_dash_reads_standard_input_and_writes_standard_output() {
         "the archive through the pipe differs"
     );
     assert!(
-        piped.stderr.contains("standard input") && piped.stderr.contains("exact"),
+        piped.stderr.contains("standard input") && !piped.stderr.contains("exact"),
         "{}",
         piped.stderr
     );

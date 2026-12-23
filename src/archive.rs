@@ -688,7 +688,7 @@ impl Default for PackOptions<'static> {
         Self {
             level: Level::HIGHEST,
             profile: Profile::default(),
-            verify: true,
+            verify: false,
             codecs: codec::BUILT_IN,
         }
     }
@@ -1649,6 +1649,7 @@ mod tests {
         let options = PackOptions {
             level: Level::Entities,
             codecs: &codecs,
+            verify: true,
             ..PackOptions::default()
         };
         let Packed { archive, report } = pack(&file, &options).unwrap();
@@ -1716,6 +1717,7 @@ mod tests {
         let options = PackOptions {
             level: Level::Messages,
             codecs: &codecs,
+            verify: true,
             ..PackOptions::default()
         };
         let raw_level_never_asks_the_codec = pack(&words(), &options).unwrap().report.level;
@@ -1727,6 +1729,7 @@ mod tests {
         let options = PackOptions {
             level: Level::Messages,
             codecs: &codecs_without_raw,
+            verify: true,
             ..PackOptions::default()
         };
         let PackError::NothingRestores(steps) = pack(&words(), &options).unwrap_err();
