@@ -1,9 +1,12 @@
 use std::fs::{self, File};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use made_up::{FramesMade, made_up_replay};
-use remcoder::archive::{MAGIC, PackOptions, Packed, WRITTEN_BY, pack, unpack};
+use remcoder::archive::{
+    MAGIC, PackOptions, Packed, Profile, WRITTEN_BY, pack, several_at_once, unpack,
+};
 use remcoder::codec::Level;
 use remcoder::codec::column::BODIES;
 use remcoder::container::column::HEADER;
@@ -68,6 +71,39 @@ fn made_up_replay_cut_inside_a_frame_restores_exactly() {
         assert_eq!(unpack(&archive).unwrap(), part);
         assert!(report.counts.frames < made.frames);
         assert!(report.tail() > 0 || cut == 16, "cut at {cut}");
+    }
+}
+
+#[test]
+fn packs_at_once_on_one_pool_give_the_archives_of_packs_alone_at_any_pool_size() {
+    let (file, _) = made_up_replay();
+    let files = [
+        &file[..],
+        &file[..file.len() / 2],
+        &file[..file.len() * 2 / 3],
+        &file[..],
+    ];
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    };
+    for profile in Profile::ALL {
+        let options = PackOptions {
+            profile,
+            ..PackOptions::default()
+        };
+        let archive = |file: &&[u8]| pack(file, &options).unwrap().archive;
+        let alone: Vec<Vec<u8>> = pool(1).install(|| files.iter().map(archive).collect());
+        for (threads, at_once) in [(1, 2), (2, 4), (3, 2), (7, 3)] {
+            let at_once = NonZeroUsize::new(at_once).unwrap();
+            let together = several_at_once(&files, at_once, &pool(threads), archive);
+            assert_eq!(
+                together, alone,
+                "{profile:?}, {threads} threads, {at_once} at once"
+            );
+        }
     }
 }
 
