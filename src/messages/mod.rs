@@ -300,7 +300,8 @@ impl<E: EntityCodec> MessageCodec<E> {
                     .split(&fields, data, serialized.first().copied(), out)
                 {
                     Ok(()) => EntityForm::Handed,
-                    Err(_) => {
+                    Err(e @ SplitError::KindMismatch { .. }) => return Err(e),
+                    Err(SplitError::Unsupported { .. }) => {
                         self.report.count(
                             Scope::Message(PACKET_ENTITIES),
                             Fallback::EntityRefused,

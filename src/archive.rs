@@ -340,6 +340,9 @@ fn split(
                 }
                 Err(refusal) => {
                     columns.roll_back();
+                    if !codec.state_is_untouched_by_a_frame_it_refuses() {
+                        return Err(refusal);
+                    }
                     counts.codec_fallbacks += 1;
                     counts
                         .first_fallback
@@ -1450,6 +1453,10 @@ mod tests {
         fn column_name(&self, key: ColumnKey) -> Option<String> {
             (key == WORDS).then(|| "reversed words".to_string())
         }
+
+        fn state_is_untouched_by_a_frame_it_refuses(&self) -> bool {
+            true
+        }
     }
 
     struct JoinsWithoutReversing;
@@ -1473,6 +1480,10 @@ mod tests {
         ) -> Result<Vec<u8>, JoinError> {
             let len = cols.count(WORD_LENGTHS)?;
             Ok(cols.bytes(WORDS, len)?.to_vec())
+        }
+
+        fn state_is_untouched_by_a_frame_it_refuses(&self) -> bool {
+            true
         }
     }
 

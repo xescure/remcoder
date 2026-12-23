@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 
 use remcoder::archive::{PackOptions, Packed, Profile, pack, unpack};
 use remcoder::backend::{self, Encoder};
-use remcoder::codec::{FrameCodec, Level};
+use remcoder::codec::{FrameCodec, Level, RawCodec};
 use remcoder::columns::{
-    ColumnKey, ColumnReader, ColumnStore, Columns, IntBytes, IntLayout, Layer,
+    ColumnKey, ColumnReader, ColumnStore, ColumnWriter, Columns, IntBytes, IntLayout, JoinError,
+    Layer, SplitError,
 };
 use remcoder::container::{self, Command};
 use remcoder::entity::Entities;
@@ -1263,4 +1264,75 @@ fn an_archive_of_adversarial_frames_is_the_same_on_one_thread_and_on_four() {
             })
     };
     assert_eq!(on(1), on(4));
+}
+
+const COUNTED_LENGTHS: ColumnKey = ColumnKey::new(Layer::Message, 1);
+const COUNTED_BODIES: ColumnKey = ColumnKey::new(Layer::Message, 2);
+
+#[derive(Default)]
+struct MasksEachBodyWithHowManyFramesItSawAndRefusesBang {
+    frames_seen: u8,
+}
+
+impl FrameCodec for MasksEachBodyWithHowManyFramesItSawAndRefusesBang {
+    fn split(
+        &mut self,
+        _command: u32,
+        _tick: u32,
+        body: &[u8],
+        out: &mut dyn ColumnWriter,
+    ) -> Result<(), SplitError> {
+        self.frames_seen = self.frames_seen.wrapping_add(1);
+        out.push_int(COUNTED_LENGTHS, body.len() as u64)?;
+        if body.starts_with(b"!") {
+            return Err(SplitError::unsupported(Layer::Message, "bang"));
+        }
+        let masked: Vec<u8> = body.iter().map(|b| b ^ self.frames_seen).collect();
+        out.push_bytes(COUNTED_BODIES, &masked)
+    }
+
+    fn join(
+        &mut self,
+        _command: u32,
+        _tick: u32,
+        cols: &mut ColumnReader<'_>,
+    ) -> Result<Vec<u8>, JoinError> {
+        self.frames_seen = self.frames_seen.wrapping_add(1);
+        let n = cols.count(COUNTED_LENGTHS)?;
+        let masked = cols.bytes(COUNTED_BODIES, n)?;
+        Ok(masked.iter().map(|b| b ^ self.frames_seen).collect())
+    }
+}
+
+fn counting_codecs(level: Level) -> Option<Box<dyn FrameCodec>> {
+    match level {
+        Level::Raw => Some(Box::new(RawCodec)),
+        _ => Some(Box::new(
+            MasksEachBodyWithHowManyFramesItSawAndRefusesBang::default(),
+        )),
+    }
+}
+
+#[test]
+fn a_frame_refused_by_a_codec_whose_state_it_changed_does_not_yield_an_archive_that_restores_differently()
+ {
+    let frames: Vec<(u32, u32, Vec<u8>)> = [&b"first"[..], b"!refused", b"after"]
+        .iter()
+        .enumerate()
+        .map(|(tick, body)| (7, tick as u32, body.to_vec()))
+        .collect();
+    let file = replay(&frames);
+    let options = PackOptions {
+        level: Level::HIGHEST,
+        verify: false,
+        codecs: &counting_codecs,
+        ..PackOptions::default()
+    };
+    let Packed { archive, .. } = pack(&file, &options).unwrap();
+    let restored = remcoder::archive::unpack_with(&archive, &counting_codecs);
+    assert!(
+        restored.as_deref().ok() == Some(file.as_slice()),
+        "{:?}",
+        restored.err()
+    );
 }

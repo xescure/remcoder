@@ -426,7 +426,7 @@ impl Entities {
         data: &[u8],
         serialized_entities: Option<&[u8]>,
         out: &mut dyn ColumnWriter,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), SplitError> {
         if self.mirror_behind_state {
             self.split_side_mirror_of_join_state.clone_from(&self.state);
             self.mirror_behind_state = false;
@@ -441,11 +441,11 @@ impl Entities {
                     fields,
                     data,
                 );
-            return Err(Refusal::Poisoned);
+            return Err(Refusal::Poisoned.into());
         }
         let Some(schema) = schema(&self.classes, &self.serializers) else {
             self.poisoned_until_full_update = true;
-            return Err(Refusal::NoSchema);
+            return Err(Refusal::NoSchema.into());
         };
         let mut scratch = Columns::default();
         let mut rows = std::mem::take(&mut self.reused_split_rows);
@@ -468,7 +468,7 @@ impl Entities {
         if let Err(e) = walked {
             self.poisoned_until_full_update = true;
             self.split_side_mirror_of_join_state.clone_from(&self.state);
-            return Err(Refusal::Walk(e));
+            return Err(Refusal::Walk(e).into());
         }
         let derived = bit_length_varints(&self.state.walk.payload_bit_lengths);
         let form = match serialized_entities {
@@ -503,18 +503,17 @@ impl Entities {
         let decided = match (rebuilt, complete) {
             (Ok(_), Ok(())) if !one_kind_per_column => {
                 self.split_side_mirror_of_join_state.clone_from(&self.state);
-                Err(Refusal::ColumnChangesKind)
+                Err(Refusal::ColumnChangesKind.into())
             }
             (Ok(joined), Ok(()))
                 if joined.entity_data == data
                     && joined.serialized_entities.as_deref() == serialized_entities =>
             {
                 self.accept(scratch, &values, &rows, out)
-                    .map_err(|e| Refusal::Walk(WalkError::Write(e.to_string())))
             }
             (rebuilt, complete) => {
                 self.split_side_mirror_of_join_state.clone_from(&self.state);
-                Err(Refusal::Mismatch(rebuilt.err().or(complete.err())))
+                Err(Refusal::Mismatch(rebuilt.err().or(complete.err())).into())
             }
         };
         self.reused_split_rows = rows;
@@ -583,7 +582,7 @@ impl EntityCodec for Entities {
         serialized_entities: Option<&[u8]>,
         out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
-        Ok(self.split_message(fields, data, serialized_entities, out)?)
+        self.split_message(fields, data, serialized_entities, out)
     }
 
     fn join(

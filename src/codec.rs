@@ -28,6 +28,10 @@ pub trait FrameCodec {
     fn column_name(&self, _key: ColumnKey) -> Option<String> {
         None
     }
+
+    fn state_is_untouched_by_a_frame_it_refuses(&self) -> bool {
+        false
+    }
 }
 
 pub mod column {
@@ -60,6 +64,10 @@ impl FrameCodec for RawCodec {
     ) -> Result<Vec<u8>, JoinError> {
         let len = cols.count(column::LENGTHS)?;
         Ok(cols.bytes(column::BODIES, len)?.to_vec())
+    }
+
+    fn state_is_untouched_by_a_frame_it_refuses(&self) -> bool {
+        true
     }
 }
 
