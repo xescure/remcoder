@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use rayon::ThreadPool;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -791,6 +794,40 @@ pub fn pack(file: &[u8], options: &PackOptions<'_>) -> Result<Packed, PackError>
     Err(PackError::NothingRestores(stepped_down))
 }
 
+pub fn several_at_once<F: Sync, A, R: Send>(
+    files: &[F],
+    at_once: NonZeroUsize,
+    pool: &ThreadPool,
+    admit: impl Fn(usize, &F) -> A + Sync,
+    each: impl Fn(&F) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let lane = || {
+        std::iter::from_fn(|| {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            files.get(at).map(|file| {
+                let _admitted = admit(at, file);
+                (at, pool.install(|| each(file)))
+            })
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..at_once.get().min(files.len()))
+            .map(|_| scope.spawn(lane))
+            .collect();
+        lanes
+            .into_iter()
+            .flat_map(|lane| {
+                lane.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.sort_unstable_by_key(|&(at, _)| at);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 pub fn unpack(archive: &[u8]) -> Result<Vec<u8>, UnpackError> {
     unpack_with(archive, codec::BUILT_IN)
 }
@@ -997,29 +1034,6 @@ mod tests {
         let one = on(1);
         assert_eq!(one, on(2));
         assert_eq!(one, on(7));
-    }
-
-    #[test]
-    fn packs_sharing_one_pool_give_the_archives_of_packs_one_at_a_time() {
-        let (every_kind, words) = (frames_of_every_kind(), words());
-        let files = [&every_kind[..], &words, &every_kind[..every_kind.len() - 3]];
-        let options = PackOptions::default();
-        let one_at_a_time: Vec<Vec<u8>> = files
-            .iter()
-            .map(|file| pack(file, &options).unwrap().archive)
-            .collect();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
-        let together: Vec<Vec<u8>> = std::thread::scope(|scope| {
-            let lanes: Vec<_> = files
-                .iter()
-                .map(|file| scope.spawn(|| pool.install(|| pack(file, &options).unwrap().archive)))
-                .collect();
-            lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
-        });
-        assert_eq!(together, one_at_a_time);
     }
 
     fn payloads(archive: &[u8]) -> Vec<(u8, Range<usize>)> {

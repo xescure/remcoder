@@ -1,9 +1,12 @@
 use std::fs::{self, File};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use made_up::{FramesMade, made_up_replay};
-use remcoder::archive::{MAGIC, PackOptions, Packed, WRITTEN_BY, pack, unpack};
+use remcoder::archive::{
+    MAGIC, PackOptions, Packed, Profile, WRITTEN_BY, pack, several_at_once, unpack,
+};
 use remcoder::codec::Level;
 use remcoder::codec::column::BODIES;
 use remcoder::container::column::HEADER;
@@ -68,6 +71,39 @@ fn made_up_replay_cut_inside_a_frame_restores_exactly() {
         assert_eq!(unpack(&archive).unwrap(), part);
         assert!(report.counts.frames < made.frames);
         assert!(report.tail() > 0 || cut == 16, "cut at {cut}");
+    }
+}
+
+#[test]
+fn packs_at_once_on_one_pool_give_the_archives_of_packs_alone_at_any_pool_size() {
+    let (file, _) = made_up_replay();
+    let files = [
+        &file[..],
+        &file[..file.len() / 2],
+        &file[..file.len() * 2 / 3],
+        &file[..],
+    ];
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    };
+    for profile in Profile::ALL {
+        let options = PackOptions {
+            profile,
+            ..PackOptions::default()
+        };
+        let archive = |file: &&[u8]| pack(file, &options).unwrap().archive;
+        let alone: Vec<Vec<u8>> = pool(1).install(|| files.iter().map(archive).collect());
+        for (threads, at_once) in [(1, 2), (2, 4), (3, 2), (7, 3)] {
+            let at_once = NonZeroUsize::new(at_once).unwrap();
+            let together = several_at_once(&files, at_once, &pool(threads), |_, _| (), archive);
+            assert_eq!(
+                together, alone,
+                "{profile:?}, {threads} threads, {at_once} at once"
+            );
+        }
     }
 }
 
@@ -398,6 +434,7 @@ fn command_line_documents_itself() {
         "always",
         "never",
         "details",
+        "jobs",
     ];
     let hidden_debugging_option = "--level";
     let hidden_debugging_option_as_fish_names_it = "-l level";
@@ -773,11 +810,12 @@ fn command_line_works_through_many_files_and_reports_each() {
         "raw",
     ]);
     assert_eq!(ran.code, FAILED, "{}", ran.stderr);
-    let lines: Vec<serde_json::Value> = ran
+    let mut lines: Vec<serde_json::Value> = ran
         .stdout
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    lines.sort_by_key(|line| line["input"].as_str().unwrap().to_owned());
     assert_eq!(lines.len(), 2, "{}", ran.stdout);
     assert_eq!(
         (&lines[0]["ok"], &lines[1]["ok"]),
@@ -832,11 +870,107 @@ fn command_line_works_through_many_files_and_reports_each() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn a_folder_packed_several_at_once_gives_the_archives_and_counts_of_one_at_a_time() {
+    let (replay, _) = made_up_replay();
+    let (dir, path) = scratch("cli-jobs");
+    fs::create_dir(path("folder")).unwrap();
+    let names = ["a", "b", "c", "d", "e"];
+    for (cut, name) in (1..).zip(names) {
+        let file = &replay[..replay.len() * cut / names.len()];
+        fs::write(path(&format!("folder/{name}.dem")), file).unwrap();
+    }
+    let pack_folder = |jobs: &str| {
+        let out = format!("out-{jobs}");
+        let ran = run(&[
+            "pack",
+            &path("folder"),
+            "--out-dir",
+            &path(&out),
+            "--jobs",
+            jobs,
+            "--threads",
+            "2",
+            "--json",
+        ]);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert!(
+            ran.stderr.contains("5 replays") && ran.stderr.contains("5 packed"),
+            "{}",
+            ran.stderr
+        );
+        let mut reports: Vec<[String; 3]> = json_lines_by_input(&ran.stdout)
+            .iter()
+            .map(|line| ["input", "archive_bytes", "sha256"].map(|key| line[key].to_string()))
+            .collect();
+        reports.sort();
+        let archives: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| fs::read(path(&format!("{out}/{name}.dem.remc"))).unwrap())
+            .collect();
+        (reports, archives)
+    };
+    let one_at_a_time = pack_folder("1");
+    assert_eq!(one_at_a_time.0.len(), names.len());
+    assert_eq!(pack_folder("3"), one_at_a_time);
+
+    let mut files: Vec<String> = names
+        .iter()
+        .map(|name| path(&format!("folder/{name}.dem")))
+        .collect();
+    files.insert(2, path("missing.dem"));
+    let mut arguments: Vec<&str> = vec!["pack"];
+    arguments.extend(files.iter().map(String::as_str));
+    let failing = path("failing");
+    arguments.extend(["--out-dir", &failing, "--jobs", "3", "--json"]);
+    let ran = run(&arguments);
+    assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    let lines = json_lines_by_input(&ran.stdout);
+    assert_eq!(lines.len(), files.len(), "{}", ran.stdout);
+    assert_eq!(
+        lines.iter().filter(|line| line["ok"] == true).count(),
+        names.len()
+    );
+    assert!(
+        ran.stderr.contains("6 replays")
+            && ran.stderr.contains("5 packed")
+            && ran.stderr.contains("1 failed"),
+        "{}",
+        ran.stderr
+    );
+    let packed: Vec<Vec<u8>> = names
+        .iter()
+        .map(|name| fs::read(dir.join("failing").join(format!("{name}.dem.remc"))).unwrap())
+        .collect();
+    assert_eq!(packed, one_at_a_time.1);
+
+    let ran = run(&arguments);
+    assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    let inputs: Vec<String> = json_lines(&ran.stdout)
+        .iter()
+        .map(|line| line["input"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        inputs, files,
+        "files that need no work report in input order"
+    );
+
+    let ran = run(&["pack", &path("folder"), "--jobs", "0"]);
+    assert_eq!(ran.code, USAGE_ERROR, "{}", ran.stderr);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
     stdout
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn json_lines_by_input(stdout: &str) -> Vec<serde_json::Value> {
+    let mut lines = json_lines(stdout);
+    lines.sort_by_key(|line| line["input"].to_string());
+    lines
 }
 
 #[test]
@@ -862,12 +996,13 @@ fn a_folder_stands_for_the_replays_or_archives_directly_in_it() {
 
     let ran = run(&["pack", &path("replays"), "--level", "raw"]);
     assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{}", ran.stdout);
-    let names: Vec<&str> = ran
+    let mut names: Vec<&str> = ran
         .stdout
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
         .filter(|word| word.ends_with(".dem"))
         .collect();
+    names.sort_unstable();
     assert_eq!(names, ["a.dem", "b.dem"], "{}", ran.stdout);
     assert!(
         ran.stdout.contains("2 replays") && ran.stdout.contains("2 packed"),
@@ -1507,7 +1642,7 @@ fn symbols_fall_back_to_ascii_when_the_locale_is_not_utf8() {
     }
     let ascii = run_in(
         &[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")],
-        &["pack", &path("replays"), "--level", "raw"],
+        &["pack", &path("replays"), "--level", "raw", "--jobs", "1"],
     );
     assert_eq!(ascii.code, 0, "{}", ascii.stderr);
     assert!(ascii.stdout.is_ascii(), "{}", ascii.stdout);
@@ -1520,7 +1655,7 @@ fn symbols_fall_back_to_ascii_when_the_locale_is_not_utf8() {
     }
     let unicode = run_in(
         &[("LANG", "en_US.UTF-8")],
-        &["pack", &path("replays"), "--level", "raw"],
+        &["pack", &path("replays"), "--level", "raw", "--jobs", "1"],
     );
     assert_eq!(unicode.code, 0, "{}", unicode.stderr);
     assert!(unicode.stdout.starts_with("✓ a.dem"), "{}", unicode.stdout);

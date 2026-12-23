@@ -311,7 +311,7 @@ impl Look {
         text.push_str(&self.fact(
             "frames",
             format!(
-                "{}, of which snappy {}: recompressed exactly {}, rebuilt from side information {}, kept raw {}",
+                "{}, snappy {}: {} recompressed exactly, {} rebuilt from side info, {} kept raw",
                 counts.frames,
                 counts.snappy_frames,
                 counts.snappy_recompressed,
