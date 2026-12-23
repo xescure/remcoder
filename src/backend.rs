@@ -1,10 +1,11 @@
 use std::borrow::Cow;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::ops::Range;
 
-use lzma_rust2::{LzmaOptions, LzmaReader, LzmaWriter};
+use lzma_rust2::{LzmaOptions, LzmaWriter};
 use rayon::prelude::*;
 use thiserror::Error;
+use xz_native::{RawDecoder, RawMethod, RawOptions, Status};
 use zstd::zstd_safe::{CParameter, DParameter};
 
 use crate::columns::{ColumnKey, ColumnStore, IntBytes, IntLayout, Layer, Stored};
@@ -589,7 +590,9 @@ fn compress(encoder: Encoder, raw: &[u8]) -> io::Result<Vec<u8>> {
     let len = raw.len() as u64;
     match encoder {
         Encoder::LzmaExtreme => lzma(raw, &xz_9e_options(len)),
-        Encoder::Lzma6 => lzma(raw, &xz_6_options(len)),
+        Encoder::Lzma6 => {
+            xz_native::compress_raw(raw, &xz_6_options(len)?).map_err(io::Error::other)
+        }
         Encoder::Zstd9Grouped => zstd(raw),
     }
 }
@@ -624,12 +627,16 @@ fn xz_9e_options(len: u64) -> LzmaOptions {
     options
 }
 
-fn xz_6_options(len: u64) -> LzmaOptions {
-    let mut options = LzmaOptions::with_preset(6);
-    options.dict_size = len
-        .next_power_of_two()
-        .clamp(LZMA_MIN_DICTIONARY, u64::from(options.dict_size)) as u32;
-    options
+fn xz_options(preset: u32, method: RawMethod) -> io::Result<RawOptions> {
+    RawOptions::preset(method, preset).map_err(io::Error::other)
+}
+
+fn xz_6_options(len: u64) -> io::Result<RawOptions> {
+    let mut options = xz_options(6, RawMethod::lzma1_ext(None, false))?;
+    options.lzma.dict_size =
+        len.next_power_of_two()
+            .clamp(LZMA_MIN_DICTIONARY, u64::from(options.lzma.dict_size)) as u32;
+    Ok(options)
 }
 
 fn lzma(raw: &[u8], options: &LzmaOptions) -> io::Result<Vec<u8>> {
@@ -639,18 +646,30 @@ fn lzma(raw: &[u8], options: &LzmaOptions) -> io::Result<Vec<u8>> {
 }
 
 fn unlzma(payload: &[u8], raw_len: u64, raw: &mut Vec<u8>) -> io::Result<()> {
-    let defaults = LzmaOptions::with_preset(9);
-    LzmaReader::new(
-        payload,
-        raw_len,
-        defaults.lc,
-        defaults.lp,
-        defaults.pb,
-        lzma_dictionary_size(raw_len),
-        None,
-    )?
-    .read_to_end(raw)
-    .map(drop)
+    let damaged = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut options = xz_options(9, RawMethod::lzma1_ext(Some(raw_len), true))?;
+    options.lzma.dict_size = lzma_dictionary_size(raw_len);
+    let mut decoder = RawDecoder::with_options(&options).map_err(io::Error::other)?;
+    raw.resize(usize::try_from(raw_len).map_err(|_| damaged())?, 0);
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let (r, w, status) = decoder
+            .decode(
+                payload.get(read..).ok_or_else(damaged)?,
+                raw.get_mut(written..).ok_or_else(damaged)?,
+                true,
+            )
+            .map_err(io::Error::other)?;
+        (read, written) = (read + r, written + w);
+        match status {
+            Status::StreamEnd if read == payload.len() => break,
+            Status::StreamEnd => return Err(damaged()),
+            _ if r == 0 && w == 0 => return Err(damaged()),
+            _ => {}
+        }
+    }
+    raw.truncate(written);
+    Ok(())
 }
 
 fn zstd_window_log(len: usize) -> u32 {
@@ -797,7 +816,10 @@ mod tests {
 
     #[test]
     fn xz_6_streams_decode_with_the_xz_9_stream_settings() {
-        let (six, nine) = (LzmaOptions::with_preset(6), LzmaOptions::with_preset(9));
+        let (six, nine) = (
+            xz_6_options(u64::MAX).unwrap().lzma,
+            LzmaOptions::with_preset(9),
+        );
         assert_eq!((six.lc, six.lp, six.pb), (nine.lc, nine.lp, nine.pb));
         assert!(u64::from(six.dict_size) <= XZ_9_DICTIONARY);
     }
@@ -1029,8 +1051,8 @@ mod tests {
         assert_eq!(lzma_dictionary_size(5000), 8192);
         assert_eq!(lzma_dictionary_size(64 << 20), 64 << 20);
         assert_eq!(lzma_dictionary_size(700 << 20), 64 << 20);
-        assert_eq!(xz_6_options(5000).dict_size, 8192);
-        assert_eq!(xz_6_options(700 << 20).dict_size, 8 << 20);
+        assert_eq!(xz_6_options(5000).unwrap().lzma.dict_size, 8192);
+        assert_eq!(xz_6_options(700 << 20).unwrap().lzma.dict_size, 8 << 20);
         assert_eq!(zstd_window_log(0), 10);
         assert_eq!(zstd_window_log(5000), 13);
         assert_eq!(zstd_window_log(32 << 20), 25);
