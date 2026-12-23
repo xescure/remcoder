@@ -15,7 +15,7 @@ use look::{
     HEADING, LITERAL, QUIET, STRONG, Symbols, error_label, paint, symbols_for_this_terminal,
     warning_label,
 };
-use progress::{Board, InFlight};
+use progress::{Board, InFlight, fitted_lines};
 use remcoder::archive::{
     self, Info, LevelError, MAGIC, PackOptions, Packed, Profile, Report, UnpackError, WRITTEN_BY,
     column_name, hex,
@@ -1522,7 +1522,7 @@ impl Target {
     }
 }
 
-fn columns_of(stream: Stream) -> Option<usize> {
+fn terminal_columns(stream: Stream) -> Option<usize> {
     let (terminal, on_a_terminal) = match stream {
         Stream::Out => (console::Term::stdout(), io::stdout().is_terminal()),
         Stream::Err => (console::Term::stderr(), io::stderr().is_terminal()),
@@ -1531,6 +1531,10 @@ fn columns_of(stream: Stream) -> Option<usize> {
         .then(|| terminal.size_checked())
         .flatten()
         .map(|(_, columns)| usize::from(columns))
+}
+
+fn columns_of(stream: Stream) -> Option<usize> {
+    terminal_columns(stream).map(|columns| columns.saturating_sub(1))
 }
 
 fn progress_is_drawn() -> bool {
@@ -1567,19 +1571,23 @@ impl Batch {
     ) -> Result<Outcome> {
         let started = Instant::now();
         let pool = thread_pool(self.threads)?;
-        let look = Look::new(
-            self.output.symbols,
-            self.output.details,
-            items
-                .iter()
-                .map(|item| item.input.short_name().chars().count())
-                .max()
-                .unwrap_or(0),
-            columns_of(self.report_to),
-        );
+        let longest_name = items
+            .iter()
+            .map(|item| item.input.short_name().chars().count())
+            .max()
+            .unwrap_or(0);
+        let look_now = || {
+            Look::new(
+                self.output.symbols,
+                self.output.details,
+                longest_name,
+                columns_of(self.report_to),
+            )
+        };
+        let look = look_now();
+        let drawn = progress_is_drawn();
         let board = Board::new(
-            progress_is_drawn(),
-            columns_of(Stream::Err),
+            drawn,
             items.len(),
             items.iter().map(|item| item.input.size()).sum(),
             self.words.noun,
@@ -1597,7 +1605,7 @@ impl Batch {
         let report = |item: &Item, result: Result<Done>| -> Result<()> {
             let mut so_far = lock();
             let skipped_before = so_far.tally.skipped;
-            let mut reported = self.report(&look, item, result, &mut so_far.tally);
+            let mut reported = self.report(&look_now(), item, result, &mut so_far.tally);
             board.finished(item.input.size(), so_far.tally.skipped == skipped_before);
             if several_files
                 && so_far.reported > 0
@@ -1608,7 +1616,13 @@ impl Batch {
             }
             so_far.reported += 1;
             so_far.worst = so_far.worst.max(reported.outcome);
-            if let Printed::ReaderGone = board.above(|| self.print(&reported))? {
+            let printed = board.above(|| {
+                if let Some(columns) = terminal_columns(self.report_to).filter(|_| drawn) {
+                    reported.to_report = fitted_lines(&reported.to_report, columns);
+                }
+                self.print(&reported)
+            });
+            if let Printed::ReaderGone = printed? {
                 so_far.reader_gone = true;
             }
             Ok(())
@@ -1652,7 +1666,7 @@ impl Batch {
             return Ok(worst);
         }
         if several_files || items.iter().any(|item| item.in_folder) {
-            self.summarize(&look, &tally, items.len(), started.elapsed())?;
+            self.summarize(&look_now(), &tally, items.len(), started.elapsed())?;
         }
         Ok(worst)
     }
