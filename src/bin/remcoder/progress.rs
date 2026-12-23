@@ -8,7 +8,10 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, P
 use crate::look::{ACCENT, QUIET, STRONG, Symbols, bytes, long_time, paint, seconds};
 
 const REDRAW_EVERY: Duration = Duration::from_millis(250);
-const OVERALL: &str = "{bar:24} {prefix}  {sizes}  {left}";
+const WIDEST_BAR: usize = 24;
+const NARROWEST_BAR: usize = 6;
+const OVERALL_BESIDES_THE_BAR: usize = 58;
+const OVERALL_WITHOUT_A_BAR: &str = "{prefix}  {sizes}  {left}";
 const IN_FLIGHT: &str = "{prefix} {msg}  {took}";
 
 pub struct Board {
@@ -49,6 +52,7 @@ impl ExpectedEnd {
 impl Board {
     pub fn new(
         drawn: bool,
+        columns: Option<usize>,
         files: usize,
         total_bytes: u64,
         noun: &'static str,
@@ -64,7 +68,12 @@ impl Board {
         let expected_end = ExpectedEnd::default();
         let overall = (files > 1).then(|| {
             let bar = multi.add(ProgressBar::new(total_bytes));
-            bar.set_style(overall_style(&expected_end, symbols, coloured));
+            bar.set_style(overall_style(
+                &expected_end,
+                &overall_template(columns),
+                symbols,
+                coloured,
+            ));
             bar.enable_steady_tick(REDRAW_EVERY);
             bar
         });
@@ -168,8 +177,26 @@ impl Drop for InFlight {
     }
 }
 
-fn overall_style(expected_end: &ExpectedEnd, symbols: Symbols, coloured: bool) -> ProgressStyle {
-    let Ok(style) = ProgressStyle::with_template(OVERALL) else {
+fn overall_template(columns: Option<usize>) -> String {
+    let bar = columns.map_or(WIDEST_BAR, |columns| {
+        columns
+            .saturating_sub(OVERALL_BESIDES_THE_BAR)
+            .min(WIDEST_BAR)
+    });
+    if bar < NARROWEST_BAR {
+        OVERALL_WITHOUT_A_BAR.to_owned()
+    } else {
+        format!("{{bar:{bar}}} {OVERALL_WITHOUT_A_BAR}")
+    }
+}
+
+fn overall_style(
+    expected_end: &ExpectedEnd,
+    template: &str,
+    symbols: Symbols,
+    coloured: bool,
+) -> ProgressStyle {
+    let Ok(style) = ProgressStyle::with_template(template) else {
         return ProgressStyle::default_bar();
     };
     let expected_end = expected_end.clone();

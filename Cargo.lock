@@ -466,6 +466,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "console",
  "indicatif",
  "lzma-rust2",
  "md-5",

@@ -8,20 +8,105 @@ use remcoder::format::KnownCodec;
 use remcoder::snappy;
 
 use crate::look::{
-    ACCENT, BAD, GOOD, QUIET, REMOVED, STRONG, Symbols, WARN, bytes, gauge, how_much_smaller,
-    long_time, padded, paint, seconds,
+    ACCENT, BAD, GAUGE_CELLS, GOOD, QUIET, REMOVED, STRONG, Symbols, WARN, bytes, gauge,
+    how_much_smaller, long_time, padded, paint, seconds, short_time, shortened, times_smaller,
 };
 
 const LAYERS_SUMMED_IN_DETAILS: [Layer; 2] = [Layer::Message, Layer::Entity];
 const LABEL_WIDTH: usize = 9;
 const RATIO_WIDTH: usize = 12;
+const SHORT_RATIO_WIDTH: usize = 5;
 const SIZE_WIDTH: usize = 7;
-const TIME_WIDTH: usize = 5;
+const TIME_WIDTH: usize = 6;
+const STATE_WIDTH: usize = 5;
+const GAP: usize = 2;
+const SYMBOL_AND_SPACE: usize = 2;
+const LONGEST_NAME_ALIGNED: usize = 40;
+const SHORTEST_NAME_BESIDE_THE_GAUGE: usize = 24;
+const SHORTEST_NAME: usize = 16;
+const TINIEST_NAME: usize = 8;
+const TOTAL: &str = "total";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    Everything,
+    NoGauge,
+    ShortRatio,
+    NoTime,
+}
+
+impl Room {
+    const fn shows_gauge(self) -> bool {
+        matches!(self, Room::Everything)
+    }
+
+    const fn shows_ratio_in_words(self) -> bool {
+        matches!(self, Room::Everything | Room::NoGauge)
+    }
+
+    const fn shows_time(self) -> bool {
+        !matches!(self, Room::NoTime)
+    }
+
+    const fn shortest_name(self) -> usize {
+        if self.shows_gauge() {
+            SHORTEST_NAME_BESIDE_THE_GAUGE
+        } else {
+            SHORTEST_NAME
+        }
+    }
+
+    const fn besides_the_name(self) -> usize {
+        let sizes = 2 * SIZE_WIDTH + 3;
+        let always = SYMBOL_AND_SPACE + GAP + sizes + GAP + STATE_WIDTH;
+        let gauge = if self.shows_gauge() {
+            GAP + GAUGE_CELLS
+        } else {
+            0
+        };
+        let ratio = if self.shows_ratio_in_words() {
+            GAP + RATIO_WIDTH
+        } else {
+            GAP + SHORT_RATIO_WIDTH
+        };
+        let time = if self.shows_time() {
+            GAP + TIME_WIDTH
+        } else {
+            0
+        };
+        always + gauge + ratio + time
+    }
+}
+
+pub fn fit(longest_name: usize, columns: Option<usize>) -> (Room, usize) {
+    let wanted = longest_name.clamp(TOTAL.len(), LONGEST_NAME_ALIGNED);
+    let Some(columns) = columns else {
+        return (Room::Everything, wanted);
+    };
+    [
+        Room::Everything,
+        Room::NoGauge,
+        Room::ShortRatio,
+        Room::NoTime,
+    ]
+    .into_iter()
+    .find_map(|room| {
+        let room_for_the_name = columns.saturating_sub(room.besides_the_name());
+        (room_for_the_name >= wanted.min(room.shortest_name()))
+            .then(|| (room, wanted.min(room_for_the_name)))
+    })
+    .unwrap_or_else(|| {
+        let left = columns.saturating_sub(Room::NoTime.besides_the_name());
+        (Room::NoTime, wanted.min(left.max(TINIEST_NAME)))
+    })
+}
 
 pub struct Look {
     pub symbols: Symbols,
     pub details: bool,
     pub name_width: usize,
+    pub room: Room,
+    pub names_shortened: bool,
 }
 
 pub struct Paths {
@@ -65,36 +150,79 @@ fn percent(n: u64, of: u64) -> f64 {
 }
 
 impl Look {
+    pub fn new(
+        symbols: Symbols,
+        details: bool,
+        longest_name: usize,
+        columns: Option<usize>,
+    ) -> Look {
+        let (room, name_width) = fit(longest_name, columns);
+        Look {
+            symbols,
+            details,
+            name_width,
+            room,
+            names_shortened: columns.is_some(),
+        }
+    }
+
+    pub fn name(&self, name: &str) -> String {
+        if self.names_shortened {
+            shortened(&self.symbols, name, self.name_width)
+        } else {
+            name.to_owned()
+        }
+    }
+
     fn headline(&self, symbol: &str, style: Style, name: &str) -> String {
         format!(
             "{} {}",
             paint(style, symbol),
-            paint(STRONG, padded(name, self.name_width))
+            paint(STRONG, padded(&self.name(name), self.name_width))
         )
+    }
+
+    fn total(&self) -> String {
+        format!(
+            "{}{}",
+            " ".repeat(SYMBOL_AND_SPACE),
+            paint(QUIET, padded(TOTAL, self.name_width))
+        )
+    }
+
+    fn time(&self, took: Duration) -> Option<String> {
+        self.room
+            .shows_time()
+            .then(|| paint(QUIET, format!("{:>TIME_WIDTH$}", short_time(took))))
     }
 
     fn sizes(&self, before: u64, after: u64) -> String {
-        self.sizes_in(before, after, SIZE_WIDTH)
-    }
-
-    fn sizes_in(&self, before: u64, after: u64, width: usize) -> String {
         format!(
             "{} {} {}",
-            paint(QUIET, format!("{:>width$}", bytes(before))),
+            paint(QUIET, format!("{:>SIZE_WIDTH$}", bytes(before))),
             paint(QUIET, self.symbols.arrow),
-            paint(STRONG, format!("{:>width$}", bytes(after)))
+            paint(STRONG, format!("{:>SIZE_WIDTH$}", bytes(after)))
         )
     }
 
-    fn saving(&self, before: u64, after: u64) -> String {
-        format!(
-            "{}  {}",
-            gauge(&self.symbols, before, after),
-            paint(
-                GOOD,
-                padded(&how_much_smaller(&self.symbols, before, after), RATIO_WIDTH)
+    fn saving(&self, before: u64, after: u64) -> Vec<String> {
+        let (ratio, width) = if self.room.shows_ratio_in_words() {
+            (how_much_smaller(&self.symbols, before, after), RATIO_WIDTH)
+        } else {
+            (
+                times_smaller(&self.symbols, before, after),
+                SHORT_RATIO_WIDTH,
             )
-        )
+        };
+        let padding = " ".repeat(width.saturating_sub(ratio.chars().count()));
+        let gauge = self
+            .room
+            .shows_gauge()
+            .then(|| gauge(&self.symbols, before, after));
+        gauge
+            .into_iter()
+            .chain([format!("{}{padding}", paint(GOOD, ratio))])
+            .collect()
     }
 
     fn note(&self, symbol: &str, style: Style, text: impl AsRef<str>) -> String {
@@ -127,13 +255,14 @@ impl Look {
         } else {
             paint(WARN, format!("{} unchecked", self.symbols.warning))
         };
-        let mut text = format!(
-            "{}  {}  {}  {}  {state}\n",
+        let mut text = row([
             self.headline(self.symbols.done, GOOD, name),
             self.sizes(report.original, report.archive),
-            self.saving(report.original, report.archive),
-            paint(QUIET, format!("{:>TIME_WIDTH$}", seconds(took))),
-        );
+        ]
+        .into_iter()
+        .chain(self.saving(report.original, report.archive))
+        .chain(self.time(took))
+        .chain([state]));
         if report.level != report.requested {
             text.push_str(&self.note(
                 self.symbols.warning,
@@ -285,13 +414,13 @@ impl Look {
         took: Duration,
         paths: &Paths,
     ) -> String {
-        let mut text = format!(
-            "{}  {}  {}  {}\n",
+        let mut text = row([
             self.headline(self.symbols.done, GOOD, name),
             self.sizes(archive, file),
-            paint(QUIET, format!("{:>TIME_WIDTH$}", seconds(took))),
-            paint(GOOD, "exact"),
-        );
+        ]
+        .into_iter()
+        .chain(self.time(took))
+        .chain([paint(GOOD, "exact")]));
         if self.details {
             text.push_str(&self.paths(paths));
             text.push_str(&self.fact("sha256", sha256));
@@ -300,13 +429,16 @@ impl Look {
     }
 
     pub fn verified(&self, name: &str, file: u64, sha256: &str, took: Duration) -> String {
-        let mut text = format!(
-            "{}  {} {}  {}\n",
+        let mut text = row([
             self.headline(self.symbols.done, GOOD, name),
-            paint(GOOD, "restores exactly to"),
-            paint(STRONG, bytes(file)),
-            paint(QUIET, seconds(took)),
-        );
+            format!(
+                "{} {}",
+                paint(GOOD, "restores exactly to"),
+                paint(STRONG, format!("{:>SIZE_WIDTH$}", bytes(file)))
+            ),
+        ]
+        .into_iter()
+        .chain(self.time(took)));
         if self.details {
             text.push_str(&self.fact("sha256", sha256));
         }
@@ -319,12 +451,12 @@ impl Look {
         } else {
             (self.symbols.warning, WARN)
         };
-        let mut text = format!(
-            "{}  {}  {}\n",
+        let mut text = row([
             self.headline(symbol, style, name),
             self.sizes(info.original, info.archive),
-            self.saving(info.original, info.archive),
-        );
+        ]
+        .into_iter()
+        .chain(self.saving(info.original, info.archive)));
         let checked = if info.verified {
             paint(GOOD, "yes, restored and compared when it was packed")
         } else {
@@ -427,8 +559,10 @@ impl Look {
                 )
             })
             .collect();
+        let rows_above = tally.done + tally.failed + if self.details { tally.skipped } else { 0 };
         let mut text = format!(
-            "\n{}  {}\n",
+            "{}{}  {}\n",
+            if rows_above > 0 { "\n" } else { "" },
             paint(
                 STRONG,
                 format!(
@@ -439,36 +573,42 @@ impl Look {
             counted.join("  ")
         );
         let (read, written) = (tally.read, tally.written);
-        let elapsed = paint(QUIET, format!("in {}", long_time(took)));
+        let elapsed = paint(QUIET, long_time(took));
         let finish = match words.finish {
             Finish::Packed if tally.restored > 0 => Finish::Restored,
             finish => finish,
         };
-        let totals = match finish {
-            Finish::Packed if read > 0 => Some(format!(
-                "{}  {}  {}",
-                self.sizes_in(read, written, 0),
-                self.saving(read, written),
-                elapsed
-            )),
-            Finish::Restored if read > 0 => {
-                Some(format!("{}  {elapsed}", self.sizes_in(read, written, 0)))
-            }
-            Finish::Checked if read > 0 => Some(format!(
-                "{} {}  {elapsed}",
-                paint(STRONG, bytes(read)),
+        let totals: Option<Vec<String>> = match finish {
+            Finish::Packed if read > 0 => Some(
+                [self.sizes(read, written)]
+                    .into_iter()
+                    .chain(self.saving(read, written))
+                    .collect(),
+            ),
+            Finish::Restored if read > 0 => Some(vec![self.sizes(read, written)]),
+            Finish::Checked if read > 0 => Some(vec![format!(
+                "{} {}",
+                paint(STRONG, format!("{:>SIZE_WIDTH$}", bytes(read))),
                 paint(QUIET, "of archives checked")
-            )),
+            )]),
             _ => None,
         };
         if let Some(totals) = totals {
-            text.push_str(&format!("  {totals}\n"));
+            text.push_str(&row([self.total()]
+                .into_iter()
+                .chain(totals)
+                .chain([elapsed])));
         }
         if let Some(flourish) = flourish(tally, finish) {
             text.push_str(&format!("  {}\n", paint(ACCENT, flourish)));
         }
         text
     }
+}
+
+fn row(parts: impl IntoIterator<Item = String>) -> String {
+    let line = parts.into_iter().collect::<Vec<_>>().join("  ");
+    format!("{}\n", line.trim_end())
 }
 
 fn flourish(tally: &Tally, finish: Finish) -> Option<&'static str> {
@@ -517,4 +657,39 @@ fn column_table(columns: &[ColumnSize]) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gauge_goes_first_then_the_name_shortens_then_words_and_time() {
+        assert_eq!(fit(13, None), (Room::Everything, 13));
+        assert_eq!(fit(60, None), (Room::Everything, LONGEST_NAME_ALIGNED));
+        assert_eq!(fit(3, Some(100)), (Room::Everything, TOTAL.len()));
+        assert_eq!(fit(13, Some(80)), (Room::Everything, 13));
+        assert_eq!(fit(13, Some(70)), (Room::NoGauge, 13));
+        assert_eq!(fit(60, Some(80)), (Room::NoGauge, 30));
+        assert_eq!(fit(60, Some(100)), (Room::Everything, 38));
+        assert_eq!(fit(40, Some(85)), (Room::NoGauge, 35));
+        assert_eq!(fit(13, Some(56)), (Room::ShortRatio, 13));
+        assert_eq!(fit(13, Some(48)), (Room::NoTime, 13));
+        assert_eq!(fit(13, Some(30)), (Room::NoTime, TINIEST_NAME));
+    }
+
+    #[test]
+    fn every_line_that_fits_stays_within_the_terminal() {
+        for columns in 40..200 {
+            for longest_name in [1, 13, 24, 60] {
+                let (room, name) = fit(longest_name, Some(columns));
+                if name > TINIEST_NAME {
+                    assert!(
+                        room.besides_the_name() + name <= columns,
+                        "{columns} {longest_name}"
+                    );
+                }
+            }
+        }
+    }
 }

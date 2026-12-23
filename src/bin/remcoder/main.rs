@@ -1458,7 +1458,16 @@ impl Target {
     }
 }
 
-const LONGEST_NAME_ALIGNED: usize = 40;
+fn columns_of(stream: Stream) -> Option<usize> {
+    let (terminal, on_a_terminal) = match stream {
+        Stream::Out => (console::Term::stdout(), io::stdout().is_terminal()),
+        Stream::Err => (console::Term::stderr(), io::stderr().is_terminal()),
+    };
+    on_a_terminal
+        .then(|| terminal.size_checked())
+        .flatten()
+        .map(|(_, columns)| usize::from(columns))
+}
 
 fn progress_is_drawn() -> bool {
     io::stderr().is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
@@ -1485,18 +1494,19 @@ impl Batch {
         mut work_on_one_file_failing_alone: impl FnMut(&Item, &InFlight) -> Result<Done>,
     ) -> Result<Outcome> {
         let started = Instant::now();
-        let look = Look {
-            symbols: self.output.symbols,
-            details: self.output.details,
-            name_width: items
+        let look = Look::new(
+            self.output.symbols,
+            self.output.details,
+            items
                 .iter()
                 .map(|item| item.input.short_name().chars().count())
                 .max()
-                .unwrap_or(0)
-                .min(LONGEST_NAME_ALIGNED),
-        };
+                .unwrap_or(0),
+            columns_of(self.report_to),
+        );
         let board = Board::new(
             progress_is_drawn(),
+            columns_of(Stream::Err),
             items.len(),
             items.iter().map(|item| item.input.size()).sum(),
             self.words.noun,
@@ -1507,7 +1517,7 @@ impl Batch {
         let mut tally = Tally::default();
         let mut worst = Outcome::Done;
         for (index, item) in items.iter().enumerate() {
-            let flight = board.start(&item.input.short_name());
+            let flight = board.start(&look.name(&item.input.short_name()));
             let result = work_on_one_file_failing_alone(item, &flight);
             drop(flight);
             let skipped_before = tally.skipped;

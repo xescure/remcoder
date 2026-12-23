@@ -16,6 +16,7 @@ pub struct Symbols {
     pub full: &'static str,
     pub empty: &'static str,
     pub bar: &'static str,
+    pub ellipsis: &'static str,
 }
 
 pub const UNICODE: Symbols = Symbols {
@@ -30,6 +31,7 @@ pub const UNICODE: Symbols = Symbols {
     full: "█",
     empty: "░",
     bar: "█▌░",
+    ellipsis: "…",
 };
 
 pub const ASCII: Symbols = Symbols {
@@ -44,6 +46,7 @@ pub const ASCII: Symbols = Symbols {
     full: "#",
     empty: ".",
     bar: "#>.",
+    ellipsis: "~",
 };
 
 const LOCALE_VARIABLES_IN_ORDER: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
@@ -139,12 +142,31 @@ pub fn long_time(took: Duration) -> String {
     }
 }
 
+pub fn short_time(took: Duration) -> String {
+    let seconds = took.as_secs_f64();
+    if seconds < 599.5 {
+        seconds_only(seconds)
+    } else if seconds < 5970.0 {
+        format!("{:.0} min", seconds / 60.0)
+    } else {
+        format!("{:.1} h", seconds / 3600.0)
+    }
+}
+
 fn seconds_only(seconds: f64) -> String {
     if seconds < 9.95 {
         format!("{seconds:.1} s")
     } else {
         format!("{seconds:.0} s")
     }
+}
+
+pub fn times_smaller(symbols: &Symbols, before: u64, after: u64) -> String {
+    let ratio = how_much_smaller(symbols, before, after);
+    if let Some(times) = ratio.strip_suffix(" smaller") {
+        return times.to_owned();
+    }
+    ratio
 }
 
 pub fn how_much_smaller(symbols: &Symbols, before: u64, after: u64) -> String {
@@ -177,6 +199,20 @@ pub fn gauge(symbols: &Symbols, before: u64, after: u64) -> String {
         paint(ACCENT, symbols.full.repeat(full)),
         paint(QUIET, symbols.empty.repeat(GAUGE_CELLS - full))
     )
+}
+
+pub fn shortened(symbols: &Symbols, text: &str, width: usize) -> String {
+    let length = text.chars().count();
+    let ellipsis = symbols.ellipsis.chars().count();
+    if length <= width || width <= ellipsis {
+        return text.to_owned();
+    }
+    let kept = width - ellipsis;
+    let tail = kept / 2;
+    let head = kept - tail;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(length - tail).collect();
+    format!("{start}{}{end}", symbols.ellipsis)
 }
 
 pub fn padded(text: &str, width: usize) -> String {
@@ -232,7 +268,11 @@ mod tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), ascii.len());
-        assert!(ASCII.arrow.is_ascii() && ASCII.times.is_ascii() && ASCII.bar.is_ascii());
+        assert!(
+            [ASCII.arrow, ASCII.times, ASCII.bar, ASCII.ellipsis]
+                .iter()
+                .all(|symbol| symbol.is_ascii())
+        );
     }
 
     #[test]
@@ -261,11 +301,38 @@ mod tests {
     }
 
     #[test]
+    fn times_in_a_row_stay_within_six_characters() {
+        let at = Duration::from_secs_f64;
+        assert_eq!(short_time(at(4.21)), "4.2 s");
+        assert_eq!(short_time(at(599.0)), "599 s");
+        assert_eq!(short_time(at(700.0)), "12 min");
+        assert_eq!(short_time(at(5960.0)), "99 min");
+        assert_eq!(short_time(at(3725.0)), "62 min");
+        assert_eq!(short_time(at(6000.0)), "1.7 h");
+        assert!(
+            [1.0, 59.0, 600.0, 5969.0, 5971.0, 86_000.0]
+                .iter()
+                .all(|&s| short_time(at(s)).chars().count() <= 6)
+        );
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_start_and_its_end() {
+        let name = "deadlock-ranked-match-with-friends.dem";
+        assert_eq!(shortened(&UNICODE, name, 16), "deadlock…nds.dem");
+        assert_eq!(shortened(&ASCII, name, 16), "deadlock~nds.dem");
+        assert_eq!(shortened(&UNICODE, name, 16).chars().count(), 16);
+        assert_eq!(shortened(&UNICODE, "a.dem", 16), "a.dem");
+    }
+
+    #[test]
     fn the_ratio_says_which_way_and_how_much() {
         assert_eq!(how_much_smaller(&UNICODE, 680, 100), "6.8× smaller");
         assert_eq!(how_much_smaller(&ASCII, 680, 100), "6.8x smaller");
         assert_eq!(how_much_smaller(&ASCII, 100, 110), "1.1x bigger");
         assert_eq!(how_much_smaller(&ASCII, 0, 10), "empty");
+        assert_eq!(times_smaller(&UNICODE, 680, 100), "6.8×");
+        assert_eq!(times_smaller(&ASCII, 100, 110), "1.1x bigger");
     }
 
     #[test]
