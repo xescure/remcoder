@@ -1,5 +1,8 @@
+mod synthetic;
+
 use std::collections::BTreeSet;
 
+use pbdems2::DecodeLimits;
 use remcoder::archive::{PackOptions, Packed, Profile, pack, unpack};
 use remcoder::backend::{self, Encoder};
 use remcoder::codec::{FrameCodec, Level, RawCodec};
@@ -1523,4 +1526,1058 @@ fn entity_bits_of_every_width_at_every_offset_up_to_the_last_byte_are_written_an
     assert_eq!(reader.bits(site, 7), Ok(0x7f));
     assert_eq!(reader.bits(site, 64), Ok(u64::MAX));
     assert_eq!(reader.bits(site, 2), Err(WalkError::Truncated));
+}
+
+struct EntityLayerRun {
+    refused: u64,
+    other_fallbacks: u64,
+    entity_values: usize,
+}
+
+fn entity_layer_on(file: &[u8]) -> EntityLayerRun {
+    let walk = container::walk(file);
+    let mut codec = MessageCodec::new(Entities::new());
+    let mut columns = ColumnStore::default();
+    for frame in &walk.frames {
+        codec
+            .split(frame.command.kind(), frame.tick, frame.body, &mut columns)
+            .unwrap();
+    }
+    codec.finish(&mut columns).unwrap();
+    assert!(
+        codec.observe_error().is_none(),
+        "{:?}",
+        codec.observe_error()
+    );
+    let mut run = EntityLayerRun {
+        refused: 0,
+        other_fallbacks: 0,
+        entity_values: columns
+            .iter()
+            .filter(|(key, _)| key.layer == Layer::Entity)
+            .map(|(_, stored)| stored.len())
+            .sum(),
+    };
+    for ((_, why), (count, _)) in &codec.report().fallbacks {
+        match why {
+            remcoder::messages::Fallback::EntityRefused => run.refused += count,
+            _ => run.other_fallbacks += count,
+        }
+    }
+    run
+}
+
+fn packed_at_entities_without_verify_restores_exactly(file: &[u8]) {
+    for profile in Profile::ALL {
+        let options = PackOptions {
+            level: Level::Entities,
+            profile,
+            verify: false,
+            ..PackOptions::default()
+        };
+        let Packed { archive, report } = pack(file, &options).unwrap();
+        assert_eq!(report.level, Level::Entities, "{:?}", report.stepped_down);
+        let restored = unpack(&archive);
+        assert!(
+            restored.as_deref().ok() == Some(file),
+            "{profile:?}: {:?}",
+            restored.err()
+        );
+    }
+}
+
+fn every_decoder_replay(seed: u64, values: synthetic::Values) -> Vec<u8> {
+    use synthetic::*;
+    let mut rng = Rng(seed);
+    let mut world = World::new(every_decoder_schema());
+    let mut replay = Replay::default();
+    replay.schema(&world.schema);
+    let thing_paths = paths_of(world.serializer_of(1), 7, 3);
+    let other_paths = paths_of(world.serializer_of(6), 7, 3);
+    let full = Message {
+        updates: vec![
+            Update::Create {
+                slot: 1,
+                class: 1,
+                serial: 7,
+                paths: thing_paths.clone(),
+            },
+            Update::Create {
+                slot: 5,
+                class: 6,
+                serial: 0x1_ffff,
+                paths: other_paths.clone(),
+            },
+            Update::Create {
+                slot: 16383,
+                class: 1,
+                serial: 0,
+                paths: thing_paths.clone(),
+            },
+        ],
+        is_delta: false,
+        pvs_bits: false,
+        values,
+        trailer: vec![],
+        serialized: Serialized::Derived,
+    };
+    let payload = world.payload(&full, &mut rng);
+    replay.entities(payload);
+    for tick in 0..6 {
+        let pick = |rng: &mut Rng, paths: &[Vec<i32>]| -> Vec<Vec<i32>> {
+            paths.iter().filter(|_| rng.chance(3)).cloned().collect()
+        };
+        let delta = Message {
+            updates: vec![
+                Update::Delta {
+                    slot: 1,
+                    paths: pick(&mut rng, &thing_paths),
+                },
+                Update::Delta {
+                    slot: 5,
+                    paths: pick(&mut rng, &other_paths),
+                },
+                Update::Delta {
+                    slot: 16383,
+                    paths: pick(&mut rng, &thing_paths),
+                },
+            ],
+            is_delta: true,
+            pvs_bits: tick % 2 == 1,
+            values,
+            trailer: vec![],
+            serialized: if tick % 3 == 0 {
+                Serialized::Absent
+            } else {
+                Serialized::Derived
+            },
+        };
+        let payload = world.payload(&delta, &mut rng);
+        replay.entities(payload);
+    }
+    replay.bytes()
+}
+
+#[test]
+fn a_synthetic_replay_with_every_field_decoder_goes_through_the_entity_layer_and_restores_exactly()
+{
+    for values in [synthetic::Values::Random, synthetic::Values::Extreme] {
+        let file = every_decoder_replay(0x5eed_0000_0000_0e17, values);
+        assert_eq!(first_message_the_reference_decoder_rejects(&file), None);
+        let run = entity_layer_on(&file);
+        assert_eq!((run.refused, run.other_fallbacks), (0, 0), "{values:?}");
+        assert!(run.entity_values > 1000, "{}", run.entity_values);
+        packed_at_entities_without_verify_restores_exactly(&file);
+    }
+}
+
+fn one_class_schema(fields: Vec<synthetic::FieldDef>) -> synthetic::SchemaDef {
+    synthetic::SchemaDef {
+        serializers: vec![synthetic::SerializerDef {
+            name: "CInventedShifter".into(),
+            fields,
+        }],
+        classes: vec![(3, "CInventedShifter".into())],
+    }
+}
+
+fn full_update(
+    world: &synthetic::World,
+    slots: &[u32],
+    values: synthetic::Values,
+) -> synthetic::Message {
+    let class = *world.schema.classes.first().map(|(id, _)| id).unwrap();
+    let paths = synthetic::paths_of(world.serializer_of(class), 7, 3);
+    synthetic::Message {
+        updates: slots
+            .iter()
+            .map(|&slot| synthetic::Update::Create {
+                slot,
+                class,
+                serial: u64::from(slot) * 11,
+                paths: paths.clone(),
+            })
+            .collect(),
+        is_delta: false,
+        pvs_bits: false,
+        values,
+        trailer: vec![],
+        serialized: synthetic::Serialized::Derived,
+    }
+}
+
+fn delta_of_every_field(
+    world: &synthetic::World,
+    slots: &[u32],
+    values: synthetic::Values,
+) -> synthetic::Message {
+    let mut message = full_update(world, slots, values);
+    message.is_delta = true;
+    message.updates = message
+        .updates
+        .into_iter()
+        .map(|update| match update {
+            synthetic::Update::Create { slot, paths, .. } => {
+                synthetic::Update::Delta { slot, paths }
+            }
+            other => other,
+        })
+        .collect();
+    message
+}
+
+fn redefined_replay(
+    before: Vec<synthetic::FieldDef>,
+    after: Vec<synthetic::FieldDef>,
+    seed: u64,
+) -> Vec<u8> {
+    use synthetic::*;
+    let mut rng = Rng(seed);
+    let mut world = World::new(one_class_schema(before));
+    let mut replay = Replay::default();
+    replay.schema(&world.schema);
+    let slots = [2, 9];
+    let payload = world.payload(&full_update(&world, &slots, Values::Random), &mut rng);
+    replay.entities(payload);
+    for _ in 0..4 {
+        let payload = world.payload(
+            &delta_of_every_field(&world, &slots, Values::Random),
+            &mut rng,
+        );
+        replay.entities(payload);
+    }
+    world.redefine(one_class_schema(after));
+    replay.schema(&world.schema);
+    let payload = world.payload(&full_update(&world, &slots, Values::Wide), &mut rng);
+    replay.entities(payload);
+    for _ in 0..4 {
+        let payload = world.payload(
+            &delta_of_every_field(&world, &slots, Values::Wide),
+            &mut rng,
+        );
+        replay.entities(payload);
+    }
+    replay.bytes()
+}
+
+#[test]
+fn second_send_tables_that_widen_a_field_keep_values_too_wide_for_the_old_width_exact_without_verify()
+ {
+    use synthetic::FieldDef;
+    let widenings = [
+        (
+            FieldDef::new("bool", "m_bSwitch"),
+            FieldDef::new("uint64", "m_bSwitch"),
+        ),
+        (
+            FieldDef::new("uint8", "m_nNarrow").encoder("fixed8"),
+            FieldDef::new("uint32", "m_nNarrow"),
+        ),
+        (
+            FieldDef::new("float32", "m_flTurned"),
+            FieldDef::new("int32", "m_flTurned"),
+        ),
+        (
+            FieldDef::new("float32", "m_flSqueezed")
+                .bits(8)
+                .range(0.0, 1.0),
+            FieldDef::new("uint64", "m_flSqueezed").encoder("fixed64"),
+        ),
+    ];
+    for (before, after) in &widenings {
+        let file = redefined_replay(vec![before.clone()], vec![after.clone()], 0x6a_0001);
+        assert_eq!(first_message_the_reference_decoder_rejects(&file), None);
+        assert!(entity_layer_on(&file).entity_values > 0);
+        packed_at_entities_without_verify_restores_exactly(&file);
+    }
+    let (before, after): (Vec<_>, Vec<_>) = widenings.into_iter().unzip();
+    let file = redefined_replay(before, after, 0x6a_0002);
+    packed_at_entities_without_verify_restores_exactly(&file);
+}
+
+fn every_decoder_world_with_both_classes_live(
+    rng: &mut synthetic::Rng,
+) -> (synthetic::World, synthetic::Replay) {
+    use synthetic::*;
+    let mut world = World::new(every_decoder_schema());
+    let mut replay = Replay::default();
+    replay.schema(&world.schema);
+    let message = Message {
+        updates: vec![
+            Update::Create {
+                slot: 4,
+                class: 1,
+                serial: 1,
+                paths: paths_of(world.serializer_of(1), 7, 2),
+            },
+            Update::Create {
+                slot: 8,
+                class: 6,
+                serial: 2,
+                paths: paths_of(world.serializer_of(6), 7, 2),
+            },
+        ],
+        is_delta: false,
+        pvs_bits: false,
+        values: Values::Random,
+        trailer: vec![],
+        serialized: Serialized::Derived,
+    };
+    let payload = world.payload(&message, rng);
+    replay.entities(payload);
+    (world, replay)
+}
+
+fn small_delta(world: &synthetic::World, rng: &mut synthetic::Rng) -> synthetic::Message {
+    use synthetic::*;
+    let updates = world
+        .live
+        .iter()
+        .map(|(&slot, &class)| Update::Delta {
+            slot,
+            paths: paths_of(world.serializer_of(class), 7, 2)
+                .into_iter()
+                .filter(|_| rng.chance(4))
+                .collect(),
+        })
+        .collect();
+    Message {
+        updates,
+        is_delta: true,
+        pvs_bits: false,
+        values: Values::Random,
+        trailer: vec![],
+        serialized: Serialized::Absent,
+    }
+}
+
+#[test]
+fn a_packet_entities_message_only_observed_between_two_split_ones_leaves_the_next_split_and_exact()
+{
+    use synthetic::*;
+    let mut rng = Rng(0x61_0001);
+    let (mut world, mut replay) = every_decoder_world_with_both_classes_live(&mut rng);
+    let delta = small_delta(&world, &mut rng);
+    let payload = world.payload(&delta, &mut rng);
+    replay.entities(payload);
+    let observed = small_delta(&world, &mut rng);
+    let (data, _) = world.entity_data(&observed, &mut rng);
+    replay.entities(raw_message_55(&[(7, &data), (7, &data)], &observed));
+    replay.entities(raw_message_55(&[], &message_of(vec![], true)));
+    for _ in 0..3 {
+        let delta = small_delta(&world, &mut rng);
+        let payload = world.payload(&delta, &mut rng);
+        replay.entities(payload);
+    }
+    let file = replay.bytes();
+    assert_eq!(first_message_the_reference_decoder_rejects(&file), None);
+    let run = entity_layer_on(&file);
+    assert_eq!((run.refused, run.other_fallbacks), (0, 0));
+    packed_at_entities_without_verify_restores_exactly(&file);
+}
+
+#[test]
+fn a_bare_tag_before_entity_data_that_deletes_a_slot_and_poisons_then_a_full_update_recreating_it_restores_exactly()
+ {
+    use synthetic::*;
+    let mut rng = Rng(0x60_0007);
+    let mut world = World::new(every_decoder_schema());
+    let mut replay = Replay::default();
+    replay.schema(&world.schema);
+    let thing = paths_of(world.serializer_of(1), 7, 2);
+    let create = Message {
+        updates: vec![Update::Create {
+            slot: 5,
+            class: 1,
+            serial: 1,
+            paths: thing.clone(),
+        }],
+        is_delta: false,
+        pvs_bits: false,
+        values: Values::Random,
+        trailer: vec![],
+        serialized: Serialized::Derived,
+    };
+    let payload = world.payload(&create, &mut rng);
+    replay.entities(payload);
+    world.live.insert(9, 1);
+    let delete_then_update_unknown = Message {
+        updates: vec![
+            Update::Delete { slot: 5 },
+            Update::Delta {
+                slot: 9,
+                paths: thing[..3].to_vec(),
+            },
+        ],
+        is_delta: true,
+        pvs_bits: false,
+        values: Values::Random,
+        trailer: vec![],
+        serialized: Serialized::Absent,
+    };
+    let (data, _) = world.entity_data(&delete_then_update_unknown, &mut rng);
+    let mut bare_tag_first = vec![1 << 3 | 7];
+    bare_tag_first.extend(raw_message_55(&[(7, &data)], &delete_then_update_unknown));
+    replay.entities(bare_tag_first);
+    world.live.clear();
+    let recreate = Message {
+        updates: vec![
+            Update::Create {
+                slot: 5,
+                class: 6,
+                serial: 2,
+                paths: paths_of(world.serializer_of(6), 7, 2),
+            },
+            Update::Create {
+                slot: 9,
+                class: 1,
+                serial: 3,
+                paths: thing.clone(),
+            },
+        ],
+        is_delta: false,
+        pvs_bits: false,
+        values: Values::Extreme,
+        trailer: vec![],
+        serialized: Serialized::Derived,
+    };
+    let payload = world.payload(&recreate, &mut rng);
+    replay.entities(payload);
+    for _ in 0..3 {
+        let delta = small_delta(&world, &mut rng);
+        let payload = world.payload(&delta, &mut rng);
+        replay.entities(payload);
+    }
+    let file = replay.bytes();
+    let run = entity_layer_on(&file);
+    assert_eq!((run.refused, run.other_fallbacks), (1, 0));
+    assert!(run.entity_values > 0);
+    packed_at_entities_without_verify_restores_exactly(&file);
+}
+
+struct RefusesOneFrameAfterSplittingIt {
+    inner: Box<dyn FrameCodec>,
+    frames_seen: u32,
+    refuse_at: u32,
+}
+
+impl FrameCodec for RefusesOneFrameAfterSplittingIt {
+    fn split(
+        &mut self,
+        kind: u32,
+        tick: u32,
+        body: &[u8],
+        out: &mut dyn remcoder::columns::ColumnWriter,
+    ) -> Result<(), remcoder::columns::SplitError> {
+        self.frames_seen += 1;
+        self.inner.split(kind, tick, body, out)?;
+        match self.frames_seen == self.refuse_at {
+            true => Err(remcoder::columns::SplitError::unsupported(
+                remcoder::columns::Layer::Entity,
+                "refused after its state moved",
+            )),
+            false => Ok(()),
+        }
+    }
+
+    fn join(
+        &mut self,
+        kind: u32,
+        tick: u32,
+        cols: &mut remcoder::columns::ColumnReader<'_>,
+    ) -> Result<Vec<u8>, remcoder::columns::JoinError> {
+        self.inner.join(kind, tick, cols)
+    }
+
+    fn finish(
+        &mut self,
+        out: &mut dyn remcoder::columns::ColumnWriter,
+    ) -> Result<(), remcoder::columns::SplitError> {
+        self.inner.finish(out)
+    }
+}
+
+fn entities_refusing_frame(refuse_at: u32) -> impl Fn(Level) -> Option<Box<dyn FrameCodec>> {
+    move |level| match level {
+        Level::Entities => Some(Box::new(RefusesOneFrameAfterSplittingIt {
+            inner: remcoder::codec::codec_for(level)?,
+            frames_seen: 0,
+            refuse_at,
+        }) as Box<dyn FrameCodec>),
+        _ => remcoder::codec::codec_for(level),
+    }
+}
+
+#[test]
+fn an_entity_level_refusal_mid_file_after_the_state_moved_steps_the_level_down_and_restores_exactly()
+ {
+    use synthetic::*;
+    let mut rng = Rng(0x25_b340);
+    let (mut world, mut replay) = every_decoder_world_with_both_classes_live(&mut rng);
+    for _ in 0..6 {
+        let delta = small_delta(&world, &mut rng);
+        let payload = world.payload(&delta, &mut rng);
+        replay.entities(payload);
+    }
+    let file = replay.bytes();
+    for refuse_at in [3, 5, 9] {
+        let factory = entities_refusing_frame(refuse_at);
+        let options = PackOptions {
+            level: Level::Entities,
+            verify: false,
+            codecs: &factory,
+            ..PackOptions::default()
+        };
+        let Packed { archive, report } = pack(&file, &options).unwrap();
+        assert_eq!(report.level, Level::Messages, "{refuse_at}");
+        assert!(!report.stepped_down.is_empty());
+        let restored = remcoder::archive::unpack_with(&archive, &factory);
+        assert!(
+            restored.as_deref().ok() == Some(file.as_slice()),
+            "{:?}",
+            restored.err()
+        );
+    }
+}
+
+fn message_of(updates: Vec<synthetic::Update>, is_delta: bool) -> synthetic::Message {
+    synthetic::Message {
+        updates,
+        is_delta,
+        pvs_bits: false,
+        values: synthetic::Values::Random,
+        trailer: vec![],
+        serialized: synthetic::Serialized::Absent,
+    }
+}
+
+#[test]
+fn one_slot_created_deleted_and_recreated_as_another_class_again_and_again_restores_exactly() {
+    use synthetic::*;
+    let mut rng = Rng(0xc1a5);
+    let mut world = World::new(every_decoder_schema());
+    let mut replay = Replay::default();
+    replay.schema(&world.schema);
+    for (round, class) in [1, 6, 6, 1, 6, 1, 1].into_iter().enumerate() {
+        let paths = paths_of(world.serializer_of(class), 7, 2);
+        let serial = round as u64 * 3;
+        let create = message_of(
+            vec![Update::Create {
+                slot: 5,
+                class,
+                serial,
+                paths: paths.clone(),
+            }],
+            round > 0,
+        );
+        let payload = world.payload(&create, &mut rng);
+        replay.entities(payload);
+        let delta = message_of(
+            vec![Update::Delta {
+                slot: 5,
+                paths: paths[..paths.len() / 2].to_vec(),
+            }],
+            true,
+        );
+        let payload = world.payload(&delta, &mut rng);
+        replay.entities(payload);
+        let leave_then_delete = match round % 2 {
+            0 => vec![Update::Delete { slot: 5 }],
+            _ => vec![Update::Leave { slot: 2 }, Update::Delete { slot: 5 }],
+        };
+        let payload = world.payload(&message_of(leave_then_delete, true), &mut rng);
+        replay.entities(payload);
+    }
+    let file = replay.bytes();
+    assert_eq!(first_message_the_reference_decoder_rejects(&file), None);
+    let run = entity_layer_on(&file);
+    assert_eq!((run.refused, run.other_fallbacks), (0, 0));
+    packed_at_entities_without_verify_restores_exactly(&file);
+}
+
+fn many_vectors_schema(vectors: usize) -> synthetic::SchemaDef {
+    synthetic::SchemaDef {
+        serializers: vec![synthetic::SerializerDef {
+            name: "CInventedCrowd".into(),
+            fields: (0..vectors)
+                .map(|i| {
+                    synthetic::FieldDef::new(
+                        "CNetworkUtlVectorBase< int32 >",
+                        &format!("m_vecRow{i}"),
+                    )
+                })
+                .collect(),
+        }],
+        classes: vec![(0, "CInventedCrowd".into())],
+    }
+}
+
+fn one_create_with_paths(
+    schema: synthetic::SchemaDef,
+    paths: Vec<Vec<i32>>,
+    values: synthetic::Values,
+) -> Vec<u8> {
+    use synthetic::*;
+    let mut rng = Rng(paths.len() as u64 + 1);
+    let mut world = World::new(schema);
+    let mut replay = Replay::default();
+    replay.schema(&world.schema);
+    let class = world.schema.classes[0].0;
+    let mut create = message_of(
+        vec![Update::Create {
+            slot: 0,
+            class,
+            serial: 0,
+            paths,
+        }],
+        false,
+    );
+    create.values = values;
+    let payload = world.payload(&create, &mut rng);
+    replay.entities(payload);
+    replay.bytes()
+}
+
+#[test]
+fn field_paths_at_the_depth_limit_and_at_and_past_the_count_limit_restore_exactly() {
+    use synthetic::*;
+    let world = World::new(every_decoder_schema());
+    let deepest = paths_of(world.serializer_of(1), 7, 2)
+        .into_iter()
+        .filter(|p| p.len() == 7)
+        .collect::<Vec<_>>();
+    assert!(!deepest.is_empty());
+    let file = one_create_with_paths(every_decoder_schema(), deepest, Values::Extreme);
+    assert_eq!(entity_layer_on(&file).refused, 0);
+    packed_at_entities_without_verify_restores_exactly(&file);
+    let limit = DecodeLimits::default().max_field_paths();
+    for (count, refused) in [(limit, 0), (limit + 1, 1)] {
+        let paths: Vec<Vec<i32>> = (0..count)
+            .map(|n| vec![(n / 4096) as i32, (n % 4096) as i32])
+            .collect();
+        let file = one_create_with_paths(
+            many_vectors_schema(count.div_ceil(4096)),
+            paths,
+            Values::Random,
+        );
+        assert_eq!(entity_layer_on(&file).refused, refused, "{count}");
+        packed_at_entities_without_verify_restores_exactly(&file);
+    }
+}
+
+#[test]
+fn strings_at_and_past_the_length_limit_and_an_unterminated_string_restore_exactly() {
+    use synthetic::*;
+    let schema = || one_class_schema(vec![FieldDef::new("CUtlString", "m_szWords")]);
+    let limit = DecodeLimits::default().max_field_string_bytes() as u64;
+    for (len, refused) in [(limit - 1, 0), (limit, 0), (limit + 1, 1)] {
+        let file = one_create_with_paths(schema(), vec![vec![0]], Values::Text(len));
+        let run = entity_layer_on(&file);
+        packed_at_entities_without_verify_restores_exactly(&file);
+        assert_eq!(run.refused, refused, "{len}");
+    }
+    let mut rng = Rng(0x0e2d);
+    let mut world = World::new(schema());
+    let mut replay = Replay::default();
+    replay.schema(&world.schema);
+    let mut create = message_of(
+        vec![Update::Create {
+            slot: 0,
+            class: 3,
+            serial: 0,
+            paths: vec![vec![0]],
+        }],
+        false,
+    );
+    create.values = Values::Text(20);
+    let (mut data, _) = world.entity_data(&create, &mut rng);
+    data.truncate(data.len() - 2);
+    replay.entities(raw_message_55(&[(7, &data)], &create));
+    let file = replay.bytes();
+    assert_eq!(entity_layer_on(&file).refused, 1);
+    packed_at_entities_without_verify_restores_exactly(&file);
+}
+
+#[test]
+fn every_field_decoder_at_extreme_values_with_trailing_bits_and_hidden_updates_restores_exactly() {
+    use synthetic::*;
+    for seed in 1..=8u64 {
+        let mut rng = Rng(seed * 0x9e37_79b9);
+        let mut world = World::new(every_decoder_schema());
+        let mut replay = Replay::default();
+        replay.schema(&world.schema);
+        let thing = paths_of(world.serializer_of(1), 7, 3);
+        let other = paths_of(world.serializer_of(6), 7, 3);
+        let mut full = message_of(
+            vec![
+                Update::Create {
+                    slot: 0,
+                    class: 1,
+                    serial: 0,
+                    paths: thing.clone(),
+                },
+                Update::Create {
+                    slot: 1,
+                    class: 6,
+                    serial: 0x1_ffff,
+                    paths: other.clone(),
+                },
+                Update::Create {
+                    slot: 16383,
+                    class: 6,
+                    serial: 1,
+                    paths: other.clone(),
+                },
+            ],
+            false,
+        );
+        full.values = Values::Extreme;
+        full.serialized = Serialized::Arbitrary;
+        full.trailer = vec![(rng.next(), (seed * 7 % 64) as u32), (rng.next(), 64)];
+        let payload = world.payload(&full, &mut rng);
+        replay.entities(payload);
+        for round in 0..4 {
+            let mut delta = message_of(
+                vec![
+                    Update::Delta {
+                        slot: 0,
+                        paths: thing.clone(),
+                    },
+                    Update::Hidden { slot: 1 },
+                    Update::Delta {
+                        slot: 16383,
+                        paths: other.clone(),
+                    },
+                ],
+                true,
+            );
+            delta.pvs_bits = true;
+            delta.values = Values::Extreme;
+            delta.trailer = vec![(rng.next(), (round * 13 + seed as u32) % 40)];
+            delta.serialized = Serialized::Derived;
+            let payload = world.payload(&delta, &mut rng);
+            replay.entities(payload);
+        }
+        let file = replay.bytes();
+        assert_eq!(first_message_the_reference_decoder_rejects(&file), None);
+        let run = entity_layer_on(&file);
+        assert_eq!((run.refused, run.other_fallbacks), (0, 0), "{seed}");
+        packed_at_entities_without_verify_restores_exactly(&file);
+    }
+}
+
+#[test]
+fn a_delta_against_an_entity_that_does_not_exist_is_refused_and_restores_exactly() {
+    use synthetic::*;
+    let mut rng = Rng(0xde17a);
+    let (mut world, mut replay) = every_decoder_world_with_both_classes_live(&mut rng);
+    world.live.insert(77, 6);
+    let ghost = message_of(
+        vec![Update::Delta {
+            slot: 77,
+            paths: paths_of(world.serializer_of(6), 7, 2),
+        }],
+        true,
+    );
+    let payload = world.payload(&ghost, &mut rng);
+    replay.entities(payload);
+    world.live.remove(&77);
+    for _ in 0..2 {
+        let delta = small_delta(&world, &mut rng);
+        let payload = world.payload(&delta, &mut rng);
+        replay.entities(payload);
+    }
+    let file = replay.bytes();
+    let run = entity_layer_on(&file);
+    assert!(run.refused >= 1);
+    packed_at_entities_without_verify_restores_exactly(&file);
+}
+
+fn some_field(rng: &mut synthetic::Rng, name: String) -> synthetic::FieldDef {
+    use synthetic::FieldDef;
+    let n = name.as_str();
+    match rng.below(14) {
+        0 => FieldDef::new("bool", n),
+        1 => FieldDef::new("int32", n),
+        2 => FieldDef::new("uint64", n),
+        3 => FieldDef::new("uint8", n).encoder("fixed8"),
+        4 => FieldDef::new("uint64", n).encoder("fixed64"),
+        5 => FieldDef::new("float32", n),
+        6 => FieldDef::new("float32", n)
+            .bits(1 + rng.below(31) as i32)
+            .range(-50.0, 50.0)
+            .flags(rng.below(8) as i32),
+        7 => FieldDef::new("float32", n).encoder("coord"),
+        8 => FieldDef::new("CUtlString", n),
+        9 => FieldDef::new("Vector", n),
+        10 => FieldDef::new("QAngle", n)
+            .bits(1 + rng.below(32) as i32)
+            .encoder("qangle_pitch_yaw"),
+        11 => FieldDef::new("CNetworkUtlVectorBase< int32 >", n),
+        12 => FieldDef::new("uint16[3]", n),
+        _ => FieldDef::new("CUtlBinaryBlock", n),
+    }
+}
+
+fn some_schema(rng: &mut synthetic::Rng, names: &[(i32, String, usize)]) -> synthetic::SchemaDef {
+    synthetic::SchemaDef {
+        serializers: names
+            .iter()
+            .map(|(_, class, fields)| synthetic::SerializerDef {
+                name: class.clone(),
+                fields: (0..*fields)
+                    .map(|i| some_field(rng, format!("m_{class}{i}")))
+                    .collect(),
+            })
+            .collect(),
+        classes: names
+            .iter()
+            .map(|(id, class, _)| (*id, class.clone()))
+            .collect(),
+    }
+}
+
+fn some_values(rng: &mut synthetic::Rng) -> synthetic::Values {
+    *rng.pick(&[
+        synthetic::Values::Random,
+        synthetic::Values::Random,
+        synthetic::Values::Extreme,
+        synthetic::Values::Wide,
+    ])
+}
+
+fn some_paths(world: &synthetic::World, class: i32, rng: &mut synthetic::Rng) -> Vec<Vec<i32>> {
+    let elements = 1 + rng.below(3) as i32;
+    let keep = 1 + rng.below(3);
+    synthetic::paths_of(world.serializer_of(class), 7, elements)
+        .into_iter()
+        .filter(|_| rng.below(keep) == 0)
+        .collect()
+}
+
+fn some_message(
+    world: &synthetic::World,
+    rng: &mut synthetic::Rng,
+    full: bool,
+) -> synthetic::Message {
+    use synthetic::*;
+    let classes: Vec<i32> = world.schema.classes.iter().map(|(id, _)| *id).collect();
+    let mut slots: Vec<u32> = (0..1 + rng.below(5))
+        .map(|_| rng.below(40) as u32)
+        .collect();
+    if !full {
+        slots.extend(world.live.keys().filter(|_| rng.chance(2)));
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    let pvs_bits = rng.chance(2);
+    let updates = slots
+        .into_iter()
+        .map(
+            |slot| match (full, world.live.contains_key(&slot), rng.below(10)) {
+                (false, true, 0) => Update::Delete { slot },
+                (false, true, 1) => Update::Leave { slot },
+                (false, true, 2) if pvs_bits => Update::Hidden { slot },
+                (false, true, _) => {
+                    let class = world.live[&slot];
+                    Update::Delta {
+                        slot,
+                        paths: some_paths(world, class, rng),
+                    }
+                }
+                _ => {
+                    let class = *rng.pick(&classes);
+                    Update::Create {
+                        slot,
+                        class,
+                        serial: rng.below(1 << 17),
+                        paths: some_paths(world, class, rng),
+                    }
+                }
+            },
+        )
+        .collect();
+    Message {
+        updates,
+        is_delta: !full,
+        pvs_bits,
+        values: some_values(rng),
+        trailer: (0..rng.below(3))
+            .map(|_| (rng.next(), rng.below(65) as u32))
+            .collect(),
+        serialized: *rng.pick(&[
+            Serialized::Absent,
+            Serialized::Derived,
+            Serialized::Arbitrary,
+        ]),
+    }
+}
+
+fn some_replay(seed: u64, with_refusals: bool) -> Vec<u8> {
+    use synthetic::*;
+    let mut rng = Rng(seed);
+    let classes: Vec<(i32, String, usize)> = (0..1 + rng.below(3))
+        .map(|i| {
+            (
+                rng.below(20) as i32 * 3 + i as i32,
+                format!("CInventedKind{i}"),
+                1 + rng.below(6) as usize,
+            )
+        })
+        .collect();
+    let mut world = World::new(some_schema(&mut rng, &classes));
+    let mut replay = Replay::default();
+    replay.schema(&world.schema);
+    let first = some_message(&world, &mut rng, true);
+    let payload = world.payload(&first, &mut rng);
+    replay.entities(payload);
+    for _ in 0..2 + rng.below(7) {
+        match (rng.below(16), with_refusals) {
+            (0, _) => {
+                world.redefine(some_schema(&mut rng, &classes));
+                replay.schema(&world.schema);
+                world.live.clear();
+                let full = some_message(&world, &mut rng, true);
+                let payload = world.payload(&full, &mut rng);
+                replay.entities(payload);
+            }
+            (1, _) => {
+                let observed = some_message(&world, &mut rng, false);
+                let (data, _) = world.entity_data(&observed, &mut rng);
+                replay.entities(raw_message_55(&[(7, &data), (7, &data)], &observed));
+            }
+            (2, true) => {
+                let ghost_slot = 40 + rng.below(20) as u32;
+                let class = world.schema.classes[0].0;
+                world.live.insert(ghost_slot, class);
+                let ghost = message_of(
+                    vec![Update::Delta {
+                        slot: ghost_slot,
+                        paths: some_paths(&world, class, &mut rng),
+                    }],
+                    true,
+                );
+                let payload = world.payload(&ghost, &mut rng);
+                replay.entities(payload);
+                world.live.remove(&ghost_slot);
+            }
+            (3, true) => {
+                let bare = some_message(&world, &mut rng, false);
+                let (data, _) = world.entity_data(&bare, &mut rng);
+                let mut payload = vec![1 << 3 | 7];
+                payload.extend(raw_message_55(&[(7, &data)], &bare));
+                replay.entities(payload);
+                world.live.clear();
+                let full = some_message(&world, &mut rng, true);
+                let payload = world.payload(&full, &mut rng);
+                replay.entities(payload);
+            }
+            _ => {
+                let delta = some_message(&world, &mut rng, false);
+                let payload = world.payload(&delta, &mut rng);
+                replay.entities(payload);
+            }
+        }
+    }
+    replay.bytes()
+}
+
+fn first_message_the_reference_decoder_rejects(file: &[u8]) -> Option<String> {
+    use pbdems2::entity::{
+        ClassInfo, EntityContainer, FieldDecodeContext, PacketEntities, SerializerContainer,
+        StringTableContainer,
+    };
+    use remcoder::adapter::{DECODE_PROFILE, decode_class_info, decode_send_tables};
+    let mut entities = EntityContainer::new();
+    let mut serializers = None;
+    let mut classes = None;
+    let mut context = FieldDecodeContext::new(1.0 / 64.0);
+    let mut paths = Vec::new();
+    for (n, frame) in container::walk(file).frames.iter().enumerate() {
+        match frame.command.kind() {
+            SEND_TABLES => {
+                let flattened = decode_send_tables(frame.body).unwrap();
+                serializers = Some(SerializerContainer::parse(flattened, DECODE_PROFILE).unwrap());
+            }
+            CLASS_INFO => {
+                classes = Some(
+                    ClassInfo::try_from_entries(decode_class_info(frame.body).unwrap()).unwrap(),
+                );
+            }
+            _ => {
+                let packet = remcoder::messages::wire::read_message(frame.body).unwrap();
+                let Value::Len(data) = packet[0].value else {
+                    return Some(format!("frame {n} is not a packet"));
+                };
+                let parsed = bits::parse(data).unwrap();
+                let (fields, data, _) =
+                    remcoder::entity::parse_packet_entities(&parsed.messages[0].payload);
+                let message =
+                    PacketEntities::new(fields.updated_entries, data, fields.has_pvs_vis_bits);
+                let decoded = entities.handle_packet_entities(
+                    message,
+                    classes.as_ref().unwrap(),
+                    serializers.as_ref().unwrap(),
+                    &StringTableContainer::default(),
+                    &mut context,
+                    &mut paths,
+                );
+                if let Err(e) = decoded {
+                    return Some(format!("frame {n}: {e}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn three_hundred_small_random_mixes_of_entity_edge_cases_restore_exactly_without_verify() {
+    let started = std::time::Instant::now();
+    let mut refused_with_one_schema = 0;
+    let mut refused_on_purpose = 0;
+    for seed in 1..=300u64 {
+        let with_refusals = seed > 150;
+        let file = some_replay(seed.wrapping_mul(0x2545_f491_4f6c_dd1d), with_refusals);
+        let run = entity_layer_on(&file);
+        let schemas = container::walk(&file)
+            .frames
+            .iter()
+            .filter(|frame| frame.command.kind() == SEND_TABLES)
+            .count();
+        match (with_refusals, schemas) {
+            (true, _) => refused_on_purpose += run.refused,
+            (false, 1) => refused_with_one_schema += run.refused,
+            (false, _) => {}
+        }
+        if !with_refusals {
+            assert_eq!(
+                first_message_the_reference_decoder_rejects(&file),
+                None,
+                "seed {seed}"
+            );
+        }
+        assert_eq!(run.other_fallbacks, 0, "seed {seed}");
+        let options = PackOptions {
+            level: Level::Entities,
+            profile: Profile::ALL[seed as usize % 3],
+            verify: false,
+            ..PackOptions::default()
+        };
+        let Packed { archive, report } = pack(&file, &options).unwrap();
+        assert_eq!(report.level, Level::Entities, "seed {seed}");
+        let restored = unpack(&archive);
+        assert!(
+            restored.as_deref().ok() == Some(file.as_slice()),
+            "seed {seed}: {:?}",
+            restored.err()
+        );
+    }
+    assert_eq!(refused_with_one_schema, 0);
+    assert!(refused_on_purpose > 0);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
 }
