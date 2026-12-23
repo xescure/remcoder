@@ -83,7 +83,7 @@ A version is newer when its MAJOR.MINOR.PATCH numbers are larger.
 | verified | meaning |
 |---|---|
 | 1 | restored and compared by `pack` before it was written |
-| 2 | packed with `--no-verify` |
+| 2 | packed without the verify pass: `pack` without `--verify` |
 
 | method | name | streams |
 |---|---|---|

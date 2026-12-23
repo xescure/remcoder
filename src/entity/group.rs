@@ -133,6 +133,33 @@ impl GroupedColumn {
         }
         Some(())
     }
+
+    fn residuals_that_give_their_rows_back(
+        &self,
+        predictor: usize,
+    ) -> Result<IntBytes, SplitError> {
+        let corrupt = || SplitError::unsupported(Layer::Entity, "stashed row does not decode");
+        let mut walk = SeriesWalk::new(self.kind, predictor);
+        let mut inverse = SeriesWalk::new(self.kind, predictor);
+        let mut rest = self.leb128_rows_series_after_series.as_slice();
+        let mut residuals = IntBytes::default();
+        for &n in &self.rows_per_series {
+            walk.next_series();
+            inverse.next_series();
+            for _ in 0..n {
+                let row = varint::take(&mut rest).ok_or_else(corrupt)?;
+                let residual = walk.encode(row);
+                if inverse.decode(residual) != row {
+                    return Err(SplitError::unsupported(
+                        Layer::Entity,
+                        "a series predictor does not give its row back",
+                    ));
+                }
+                residuals.push(residual);
+            }
+        }
+        Ok(residuals)
+    }
 }
 
 impl StashColumn {
@@ -157,9 +184,19 @@ pub struct Stash {
     columns: Vec<StashColumn>,
     column_by_key: FxHashMap<ColumnKey, u32>,
     series: SeriesTable<StashSeries>,
+    kind_offered_first_by_key: FxHashMap<ColumnKey, Kind>,
 }
 
 impl Stash {
+    pub fn keeps_one_kind_per_column(
+        &mut self,
+        rows: impl IntoIterator<Item = (ColumnKey, Kind)>,
+    ) -> bool {
+        let first = &mut self.kind_offered_first_by_key;
+        rows.into_iter()
+            .all(|(key, kind)| *first.entry(key).or_insert(kind) == kind)
+    }
+
     pub fn push(&mut self, key: ColumnKey, kind: Kind, series: SeriesKey, value: u64) {
         let columns = &mut self.columns;
         let column_by_key = &mut self.column_by_key;
@@ -225,10 +262,7 @@ impl Finished {
             true => predictor_with_smallest_compressed_sample(&column).ok_or_else(corrupt)?,
             false => 0,
         };
-        let mut residuals = IntBytes::default();
-        column
-            .each_residual(predictor, |r| residuals.push(r))
-            .ok_or_else(corrupt)?;
+        let residuals = column.residuals_that_give_their_rows_back(predictor)?;
         Ok(Self {
             predictor,
             rows_per_series: column.rows_per_series,
@@ -423,6 +457,28 @@ mod tests {
     use super::*;
     use crate::columns::Columns;
     use crate::entity::bits::{Num, Site};
+
+    #[test]
+    fn a_column_keeps_the_kind_of_the_first_rows_offered_and_refuses_rows_of_another() {
+        let key = ColumnKey::new(Layer::Entity, 7);
+        let mut checked = Stash::default();
+        assert!(checked.keeps_one_kind_per_column([(key, kind(1))]));
+        assert!(checked.keeps_one_kind_per_column([(key, kind(1)), (key, kind(1))]));
+        assert!(!checked.keeps_one_kind_per_column([(key, kind(32))]));
+        let other = ColumnKey::new(Layer::Entity, 8);
+        assert!(!checked.keeps_one_kind_per_column([(other, kind(8)), (other, kind(16))]));
+    }
+
+    #[test]
+    fn a_row_wider_than_its_column_fails_the_finish_instead_of_coming_back_masked() {
+        let key = ColumnKey::new(Layer::Entity, 7);
+        let mut stash = Stash::default();
+        [1, 0, 300]
+            .into_iter()
+            .for_each(|value| stash.push(key, kind(1), (1, 0), value));
+        let mut cols = Columns::default();
+        assert!(stash.finish(&mut cols).is_err());
+    }
 
     #[test]
     fn rows_come_back_per_series_in_arrival_order() {

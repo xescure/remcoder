@@ -2,12 +2,14 @@ use std::collections::BTreeSet;
 
 use remcoder::archive::{PackOptions, Packed, Profile, pack, unpack};
 use remcoder::backend::{self, Encoder};
-use remcoder::codec::{FrameCodec, Level};
+use remcoder::codec::{FrameCodec, Level, RawCodec};
 use remcoder::columns::{
-    ColumnKey, ColumnReader, ColumnStore, Columns, IntBytes, IntLayout, Layer,
+    ColumnKey, ColumnReader, ColumnStore, ColumnWriter, Columns, IntBytes, IntLayout, JoinError,
+    Layer, SplitError,
 };
 use remcoder::container::{self, Command};
-use remcoder::entity::Entities;
+use remcoder::entity::bits::{BitIo, BitWriter, Sink, Site, Split};
+use remcoder::entity::{Entities, WalkError};
 use remcoder::messages::keys::Kind;
 use remcoder::messages::wire::{Field, Value, put_field};
 use remcoder::messages::{MessageCodec, RawEntityData, bits, describe};
@@ -1263,4 +1265,262 @@ fn an_archive_of_adversarial_frames_is_the_same_on_one_thread_and_on_four() {
             })
     };
     assert_eq!(on(1), on(4));
+}
+
+const COUNTED_LENGTHS: ColumnKey = ColumnKey::new(Layer::Message, 1);
+const COUNTED_BODIES: ColumnKey = ColumnKey::new(Layer::Message, 2);
+
+#[derive(Default)]
+struct MasksEachBodyWithHowManyFramesItSawAndRefusesBang {
+    frames_seen: u8,
+}
+
+impl FrameCodec for MasksEachBodyWithHowManyFramesItSawAndRefusesBang {
+    fn split(
+        &mut self,
+        _command: u32,
+        _tick: u32,
+        body: &[u8],
+        out: &mut dyn ColumnWriter,
+    ) -> Result<(), SplitError> {
+        self.frames_seen = self.frames_seen.wrapping_add(1);
+        out.push_int(COUNTED_LENGTHS, body.len() as u64)?;
+        if body.starts_with(b"!") {
+            return Err(SplitError::unsupported(Layer::Message, "bang"));
+        }
+        let masked: Vec<u8> = body.iter().map(|b| b ^ self.frames_seen).collect();
+        out.push_bytes(COUNTED_BODIES, &masked)
+    }
+
+    fn join(
+        &mut self,
+        _command: u32,
+        _tick: u32,
+        cols: &mut ColumnReader<'_>,
+    ) -> Result<Vec<u8>, JoinError> {
+        self.frames_seen = self.frames_seen.wrapping_add(1);
+        let n = cols.count(COUNTED_LENGTHS)?;
+        let masked = cols.bytes(COUNTED_BODIES, n)?;
+        Ok(masked.iter().map(|b| b ^ self.frames_seen).collect())
+    }
+}
+
+fn counting_codecs(level: Level) -> Option<Box<dyn FrameCodec>> {
+    match level {
+        Level::Raw => Some(Box::new(RawCodec)),
+        _ => Some(Box::new(
+            MasksEachBodyWithHowManyFramesItSawAndRefusesBang::default(),
+        )),
+    }
+}
+
+#[test]
+fn a_frame_refused_by_a_codec_whose_state_it_changed_does_not_yield_an_archive_that_restores_differently()
+ {
+    let frames: Vec<(u32, u32, Vec<u8>)> = [&b"first"[..], b"!refused", b"after"]
+        .iter()
+        .enumerate()
+        .map(|(tick, body)| (7, tick as u32, body.to_vec()))
+        .collect();
+    let file = replay(&frames);
+    let options = PackOptions {
+        level: Level::HIGHEST,
+        verify: false,
+        codecs: &counting_codecs,
+        ..PackOptions::default()
+    };
+    let Packed { archive, .. } = pack(&file, &options).unwrap();
+    let restored = remcoder::archive::unpack_with(&archive, &counting_codecs);
+    assert!(
+        restored.as_deref().ok() == Some(file.as_slice()),
+        "{:?}",
+        restored.err()
+    );
+}
+
+enum FrameOp {
+    Int(ColumnKey, u64),
+    Bytes(ColumnKey, Vec<u8>),
+    Ints(ColumnKey, Vec<u64>, IntLayout),
+    Append(Columns),
+}
+
+fn int_bytes_in(layout: IntLayout, values: &[u64]) -> IntBytes {
+    match layout {
+        IntLayout::Varint => values.iter().copied().collect(),
+        IntLayout::Fixed(width) => {
+            let bytes = values
+                .iter()
+                .flat_map(|v| v.to_le_bytes().into_iter().take(width))
+                .collect();
+            IntBytes::from_bytes(layout, bytes).unwrap()
+        }
+    }
+}
+
+fn random_frame(rng: &mut Xorshift, keys: &[ColumnKey]) -> Vec<FrameOp> {
+    let pick = |rng: &mut Xorshift| keys[rng.below(keys.len() as u64) as usize];
+    let as_bytes = |rng: &mut Xorshift, key: ColumnKey| {
+        let clash = rng.below(40) == 0;
+        (key.id % 2 == 1) != clash
+    };
+    (0..rng.below(12))
+        .map(|_| {
+            let key = pick(rng);
+            match (rng.below(4), as_bytes(rng, key)) {
+                (3, _) => {
+                    let mut more = Columns::default();
+                    for _ in 0..rng.below(3) + 1 {
+                        let key = pick(rng);
+                        let _ = match as_bytes(rng, key) {
+                            true => {
+                                let bytes = rng.bytes_below(9);
+                                more.push_bytes(key, &bytes)
+                            }
+                            false => more.push_int(key, rng.value()),
+                        };
+                    }
+                    FrameOp::Append(more)
+                }
+                (_, true) => FrameOp::Bytes(key, rng.bytes_below(9)),
+                (2, false) => {
+                    let width = [1, 2, 4, 8][rng.below(4) as usize];
+                    let layout = match rng.below(2) {
+                        0 => IntLayout::Varint,
+                        _ => IntLayout::Fixed(width),
+                    };
+                    let cap = match layout {
+                        IntLayout::Fixed(w) if w < 8 => (1u64 << (8 * w)) - 1,
+                        _ => u64::MAX,
+                    };
+                    let values = (0..rng.below(5) + 1)
+                        .map(|_| rng.value().min(cap))
+                        .collect();
+                    FrameOp::Ints(key, values, layout)
+                }
+                (_, false) => FrameOp::Int(key, rng.value()),
+            }
+        })
+        .collect()
+}
+
+fn write_frame(out: &mut dyn ColumnWriter, ops: &[FrameOp]) -> Result<(), SplitError> {
+    ops.iter().try_for_each(|op| match op {
+        FrameOp::Int(key, v) => out.push_int(*key, *v),
+        FrameOp::Bytes(key, b) => out.push_bytes(*key, b),
+        FrameOp::Ints(key, values, layout) => out.push_ints(*key, int_bytes_in(*layout, values)),
+        FrameOp::Append(more) => out.append_columns(Columns(more.0.clone())),
+    })
+}
+
+#[test]
+fn a_store_holds_exactly_the_frames_it_kept_whatever_the_refused_frames_wrote_before_refusing() {
+    let mut rng = Xorshift(0x5eed_0000_0000_c0de);
+    let mut runs_that_met_a_clash_at_commit = 0;
+    for _ in 0..400 {
+        let keys: Vec<ColumnKey> = (0..rng.below(6) + 1)
+            .map(|_| ColumnKey::new(Layer::ALL[rng.below(5) as usize], rng.below(16)))
+            .collect();
+        let mut store = ColumnStore::default();
+        let mut kept = Columns::default();
+        for _ in 0..rng.below(40) {
+            let ops = random_frame(&mut rng, &keys);
+            let mut with_frame = Columns(kept.0.clone());
+            let model = write_frame(&mut with_frame, &ops);
+            store.checkpoint();
+            let written = write_frame(&mut store, &ops);
+            let refused = rng.below(3) == 0;
+            match (written, refused) {
+                (Err(_), _) => {
+                    assert!(model.is_err());
+                    store.roll_back();
+                }
+                (Ok(()), true) => store.roll_back(),
+                (Ok(()), false) => match model {
+                    Ok(()) => {
+                        store.commit().unwrap();
+                        kept = with_frame;
+                    }
+                    Err(_) => {
+                        assert!(store.commit().is_err());
+                        runs_that_met_a_clash_at_commit += 1;
+                        break;
+                    }
+                },
+            }
+            assert_eq!(Columns::from(&store), kept);
+        }
+    }
+    assert!(runs_that_met_a_clash_at_commit > 0);
+}
+
+struct KeepsNothing;
+
+impl Sink for KeepsNothing {
+    fn put(&mut self, _site: Site, _value: u64) -> Result<(), WalkError> {
+        Ok(())
+    }
+}
+
+fn low_bits(value: u64, n: u32) -> u64 {
+    value.checked_shl(64 - n).map_or(0, |v| v >> (64 - n))
+}
+
+fn packed_one_bit_at_a_time(fields: &[(u64, u32)]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut len = 0usize;
+    for &(value, n) in fields {
+        for i in 0..n {
+            if len.is_multiple_of(8) {
+                bytes.push(0);
+            }
+            let bit = (value >> i) & 1;
+            *bytes.last_mut().unwrap() |= (bit as u8) << (len % 8);
+            len += 1;
+        }
+    }
+    bytes
+}
+
+#[test]
+fn entity_bits_of_every_width_at_every_offset_up_to_the_last_byte_are_written_and_read_back_as_one_bit_at_a_time()
+ {
+    const EDGE_WIDTHS: [u32; 15] = [0, 1, 2, 7, 8, 9, 31, 32, 33, 55, 56, 57, 63, 64, 64];
+    let site = Site::new(9, 0);
+    let mut rng = Xorshift(0x5eed_0000_0000_b175);
+    for _ in 0..3000 {
+        let mut fields: Vec<(u64, u32)> = (0..rng.below(24))
+            .map(|_| {
+                let n = match rng.below(2) {
+                    0 => EDGE_WIDTHS[rng.below(EDGE_WIDTHS.len() as u64) as usize],
+                    _ => rng.below(65) as u32,
+                };
+                (rng.next(), n)
+            })
+            .collect();
+        let bits: u32 = fields.iter().map(|&(_, n)| n).sum();
+        fields.push((0, bits.next_multiple_of(8) - bits));
+
+        let mut writer = BitWriter::default();
+        fields.iter().for_each(|&(value, n)| writer.push(value, n));
+        assert_eq!(writer.bit_len(), (bits as usize).div_ceil(8) * 8);
+        let written = writer.into_bytes().unwrap();
+        assert_eq!(written, packed_one_bit_at_a_time(&fields));
+
+        let mut reader = Split::new(&written, KeepsNothing);
+        for &(value, n) in &fields {
+            assert_eq!(reader.bits(site, n), Ok(low_bits(value, n)));
+        }
+        assert_eq!(reader.bits(site, 0), Ok(0));
+        assert_eq!(reader.bits(site, 1), Err(WalkError::Truncated));
+        assert_eq!(reader.position(), written.len() * 8);
+    }
+    let mut unpadded = BitWriter::default();
+    unpadded.push(u64::MAX, 63);
+    assert_eq!(unpadded.into_bytes(), Err(WalkError::PartialByte));
+    let mut reader = Split::new(&[0xff; 9], KeepsNothing);
+    assert_eq!(reader.bits(site, 65), Err(WalkError::Truncated));
+    assert_eq!(reader.bits(site, 7), Ok(0x7f));
+    assert_eq!(reader.bits(site, 64), Ok(u64::MAX));
+    assert_eq!(reader.bits(site, 2), Err(WalkError::Truncated));
 }

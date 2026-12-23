@@ -250,11 +250,7 @@ impl Look {
 
     pub fn packed(&self, name: &str, report: &Report, paths: &Paths) -> String {
         let took = report.pack_time + report.verify_time;
-        let state = if report.verified {
-            paint(GOOD, "exact")
-        } else {
-            paint(WARN, format!("{} unchecked", self.symbols.warning))
-        };
+        let exact = report.verified.then(|| paint(GOOD, "exact"));
         let mut text = row([
             self.headline(self.symbols.done, GOOD, name),
             self.sizes(report.original, report.archive),
@@ -262,7 +258,7 @@ impl Look {
         .into_iter()
         .chain(self.saving(report.original, report.archive))
         .chain(self.time(took))
-        .chain([state]));
+        .chain(exact));
         if report.level != report.requested {
             text.push_str(&self.note(
                 self.symbols.warning,
@@ -272,13 +268,6 @@ impl Look {
                     report.level.name(),
                     report.requested.name()
                 ),
-            ));
-        }
-        if !report.verified {
-            text.push_str(&self.note(
-                self.symbols.warning,
-                WARN,
-                "not checked: run remcoder verify on it before you trust it",
             ));
         }
         if self.details {
@@ -462,7 +451,7 @@ impl Look {
         } else {
             paint(
                 WARN,
-                "no: packed with --no-verify; run remcoder verify before you trust it",
+                "no: packed without --verify; run remcoder verify before you trust it",
             )
         };
         text.push_str(&self.fact("checked", checked));
