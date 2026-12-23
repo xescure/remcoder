@@ -1,13 +1,16 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::error::ErrorKind;
 use clap::{Args, ColorChoice, CommandFactory, Parser, Subcommand, ValueEnum};
+use jobs::Jobs;
 use look::{
     HEADING, LITERAL, QUIET, STRONG, Symbols, error_label, paint, symbols_for_this_terminal,
     warning_label,
@@ -26,6 +29,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use text::{Finish, Look, Paths, Tally, Words, tip_line};
 
+mod jobs;
 mod look;
 mod progress;
 mod text;
@@ -448,6 +452,12 @@ struct PackArgs {
                 thread that is compressing"
     )]
     threads: Option<usize>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Files to pack at once [default: automatic, from the cores and the free memory]"
+    )]
+    jobs: Option<NonZeroUsize>,
 }
 
 #[derive(Args)]
@@ -674,6 +684,15 @@ struct Batch {
     json: bool,
     report_to: Stream,
     removing: bool,
+    threads: Option<usize>,
+    jobs: Jobs,
+}
+
+struct SoFar {
+    tally: Tally,
+    worst: Outcome,
+    reported: usize,
+    reader_gone: bool,
 }
 
 struct Reported {
@@ -816,14 +835,11 @@ fn usage_error(message: &str) -> ! {
         .exit()
 }
 
-fn set_threads(threads: Option<usize>) -> Result<()> {
-    if let Some(threads) = threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build_global()
-            .context("setting the number of threads")?;
-    }
-    Ok(())
+fn thread_pool(threads: Option<usize>) -> Result<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.unwrap_or(0))
+        .build()
+        .context("setting the number of threads")
 }
 
 fn run(cli: Cli) -> Result<Outcome> {
@@ -854,9 +870,8 @@ fn run(cli: Cli) -> Result<Outcome> {
             threads,
         } => {
             refuse_standard_input_misused(&archives);
-            set_threads(threads)?;
             let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
-            Batch::to_standard_output(output, VERIFYING, json)
+            Batch::to_standard_output(output, VERIFYING, json, threads)
                 .each(&items, |item, flight| verify_one(&item.input, flight))
         }
         Command::Info {
@@ -866,7 +881,7 @@ fn run(cli: Cli) -> Result<Outcome> {
         } => {
             refuse_standard_input_misused(&archives);
             let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
-            Batch::to_standard_output(output, DESCRIBING, json)
+            Batch::to_standard_output(output, DESCRIBING, json, None)
                 .each(&items, |item, flight| info_one(&item.input, flight))
         }
         Command::Completions { shell } => {
@@ -909,6 +924,7 @@ fn pack(arguments: PackArgs, output_look: Output) -> Result<Outcome> {
         level,
         json,
         threads,
+        jobs,
     } = arguments;
     refuse_output_with_several_files_or_a_folder(&files, game_folder, output.as_deref(), "archive");
     let reads_standard_input = refuse_standard_input_misused(&files);
@@ -925,7 +941,6 @@ fn pack(arguments: PackArgs, output_look: Output) -> Result<Outcome> {
         reads_standard_input,
         output.as_deref(),
     );
-    set_threads(threads)?;
     if remove_original {
         anstream::eprintln!(
             "{} the archive format is experimental: archives are only promised to be \
@@ -950,6 +965,8 @@ fn pack(arguments: PackArgs, output_look: Output) -> Result<Outcome> {
         json,
         report_to,
         removing: remove_original,
+        threads,
+        jobs: jobs.map_or(Jobs::Automatic, Jobs::AtMost),
     };
     batch.each(&items, |item, flight| {
         let target = target(item, output.as_deref(), out_dir.as_deref(), with_extension)?;
@@ -982,7 +999,6 @@ fn unpack(arguments: UnpackArgs, output_look: Output) -> Result<Outcome> {
         reads_standard_input,
         output.as_deref(),
     );
-    set_threads(threads)?;
     let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
     let batch = Batch {
         output: output_look,
@@ -990,6 +1006,8 @@ fn unpack(arguments: UnpackArgs, output_look: Output) -> Result<Outcome> {
         json,
         report_to,
         removing: remove_archive,
+        threads,
+        jobs: Jobs::AtMost(NonZeroUsize::MIN),
     };
     batch.each(&items, |item, flight| {
         let target = target(
@@ -1291,7 +1309,11 @@ fn refuse_a_command_read_as_a_file(files: &[PathBuf]) {
 
 fn bare_items(items: &[Item], output: Output) -> Result<Outcome> {
     let options = PackOptions::default();
-    Batch::to_standard_output(output, BARE_FILES, false).each(items, |item, flight| {
+    let batch = Batch {
+        jobs: Jobs::Automatic,
+        ..Batch::to_standard_output(output, BARE_FILES, false, None)
+    };
+    batch.each(items, |item, flight| {
         let Input::File(file) = &item.input else {
             bail!(STANDARD_STREAMS_NEED_A_COMMAND);
         };
@@ -1475,22 +1497,30 @@ fn standard_error_is_coloured() -> bool {
 }
 
 impl Batch {
-    fn to_standard_output(output: Output, words: Words, json: bool) -> Batch {
+    fn to_standard_output(
+        output: Output,
+        words: Words,
+        json: bool,
+        threads: Option<usize>,
+    ) -> Batch {
         Batch {
             output,
             words,
             json,
             report_to: Stream::Out,
             removing: false,
+            threads,
+            jobs: Jobs::AtMost(NonZeroUsize::MIN),
         }
     }
 
     fn each(
         &self,
         items: &[Item],
-        mut work_on_one_file_failing_alone: impl FnMut(&Item, &InFlight) -> Result<Done>,
+        work_on_one_file_failing_alone: impl Fn(&Item, &InFlight) -> Result<Done> + Sync,
     ) -> Result<Outcome> {
         let started = Instant::now();
+        let pool = thread_pool(self.threads)?;
         let look = Look::new(
             self.output.symbols,
             self.output.details,
@@ -1511,27 +1541,56 @@ impl Batch {
             standard_error_is_coloured(),
         );
         let several_files = items.len() > 1;
-        let mut tally = Tally::default();
-        let mut worst = Outcome::Done;
-        for (index, item) in items.iter().enumerate() {
-            let flight = board.start(&look.name(&item.input.short_name()));
-            let result = work_on_one_file_failing_alone(item, &flight);
-            drop(flight);
-            let skipped_before = tally.skipped;
-            let mut reported = self.report(&look, item, result, &mut tally);
-            board.finished(item.input.size(), tally.skipped == skipped_before);
-            if several_files && index > 0 && !self.json && matches!(self.words.finish, Finish::Read)
-            {
-                reported.to_report.insert(0, '\n');
-            }
-            worst = worst.max(reported.outcome);
-            let printed = board.above(|| self.print(&reported))?;
-            if let Printed::ReaderGone = printed {
-                board.clear();
-                return Ok(worst);
-            }
-        }
+        let so_far = Mutex::new(SoFar {
+            tally: Tally::default(),
+            worst: Outcome::Done,
+            reported: 0,
+            reader_gone: false,
+        });
+        let lock = || so_far.lock().unwrap_or_else(PoisonError::into_inner);
+        let admission = self.jobs.admission(pool.current_num_threads());
+        let printed = archive::several_at_once(
+            items,
+            self.jobs.at_once(pool.current_num_threads()),
+            &pool,
+            |at, item| admission.admit(at, item.input.size()),
+            |item| {
+                if lock().reader_gone {
+                    return Ok(());
+                }
+                let flight = board.start(&look.name(&item.input.short_name()));
+                let result = work_on_one_file_failing_alone(item, &flight);
+                drop(flight);
+                let mut so_far = lock();
+                let skipped_before = so_far.tally.skipped;
+                let mut reported = self.report(&look, item, result, &mut so_far.tally);
+                board.finished(item.input.size(), so_far.tally.skipped == skipped_before);
+                if several_files
+                    && so_far.reported > 0
+                    && !self.json
+                    && matches!(self.words.finish, Finish::Read)
+                {
+                    reported.to_report.insert(0, '\n');
+                }
+                so_far.reported += 1;
+                so_far.worst = so_far.worst.max(reported.outcome);
+                if let Printed::ReaderGone = board.above(|| self.print(&reported))? {
+                    so_far.reader_gone = true;
+                }
+                Ok(())
+            },
+        );
         board.clear();
+        printed.into_iter().collect::<Result<()>>()?;
+        let SoFar {
+            tally,
+            worst,
+            reader_gone,
+            ..
+        } = so_far.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if reader_gone {
+            return Ok(worst);
+        }
         if several_files || items.iter().any(|item| item.in_folder) {
             self.summarize(&look, &tally, items.len(), started.elapsed())?;
         }
