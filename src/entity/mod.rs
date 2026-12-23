@@ -330,6 +330,7 @@ pub struct Entities {
     classes: Option<ClassInfo>,
     state: Side,
     split_side_mirror_of_join_state: Side,
+    mirror_behind_state: bool,
     poisoned_until_full_update: bool,
     split_side_stash: Stash,
     join_side_grouped: Grouped,
@@ -426,6 +427,10 @@ impl Entities {
         serialized_entities: Option<&[u8]>,
         out: &mut dyn ColumnWriter,
     ) -> Result<(), Refusal> {
+        if self.mirror_behind_state {
+            self.split_side_mirror_of_join_state.clone_from(&self.state);
+            self.mirror_behind_state = false;
+        }
         self.clear_poison_on_full_update(fields);
         if self.poisoned_until_full_update {
             self.advance_or_poison(fields, data);
@@ -566,6 +571,7 @@ impl EntityCodec for Entities {
             let (fields, data, _) = parse_packet_entities(payload);
             self.clear_poison_on_full_update(&fields);
             self.advance_or_poison(&fields, data);
+            self.mirror_behind_state = true;
         }
         Ok(())
     }
