@@ -102,10 +102,7 @@ fn examples() -> String {
             &format!("remcoder match.dem.{EXTENSION}"),
             "restore match.dem from it",
         ),
-        (
-            "remcoder replays",
-            "pack each *.dem in the folder replays that has no archive yet",
-        ),
+        ("remcoder replays", "pack the folder's new replays"),
         (
             "remcoder",
             "find the game's replays folder, ask, then pack it",
