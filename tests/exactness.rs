@@ -1471,7 +1471,7 @@ fn packed_one_bit_at_a_time(fields: &[(u64, u32)]) -> Vec<u8> {
     let mut len = 0usize;
     for &(value, n) in fields {
         for i in 0..n {
-            if len % 8 == 0 {
+            if len.is_multiple_of(8) {
                 bytes.push(0);
             }
             let bit = (value >> i) & 1;
@@ -1499,7 +1499,7 @@ fn entity_bits_of_every_width_at_every_offset_up_to_the_last_byte_are_written_an
             })
             .collect();
         let bits: u32 = fields.iter().map(|&(_, n)| n).sum();
-        fields.push((0, (8 - bits % 8) % 8));
+        fields.push((0, bits.next_multiple_of(8) - bits));
 
         let mut writer = BitWriter::default();
         fields.iter().for_each(|&(value, n)| writer.push(value, n));
