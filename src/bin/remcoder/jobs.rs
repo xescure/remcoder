@@ -1,17 +1,22 @@
 use std::num::NonZeroUsize;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
+use remcoder::archive::Profile;
+
 const PEAK_OF_ANY_FILE: u64 = 300_000_000;
-const PEAK_PER_BYTE_OF_THE_FILE: u64 = 6;
+const PEAK_PER_TWO_BYTES_LIGHT_OR_BALANCED: u64 = 9;
+const PEAK_PER_TWO_BYTES_MAX: u64 = 12;
 const BUDGET_WHEN_MEMORY_IS_UNKNOWN: u64 = 4_000_000_000;
+const BUDGET_IN_FIFTHS_OF_AVAILABLE: u64 = 4;
 
 #[derive(Clone, Copy)]
 pub enum Jobs {
-    Automatic,
+    Automatic(Profile),
     AtMost(NonZeroUsize),
 }
 
 pub struct Admission {
+    profile: Profile,
     budget: u64,
     at_once: usize,
     running: Mutex<Running>,
@@ -30,8 +35,12 @@ pub struct Admitted<'a> {
     peak: u64,
 }
 
-pub fn peak_of(file_bytes: u64) -> u64 {
-    PEAK_OF_ANY_FILE.saturating_add(file_bytes.saturating_mul(PEAK_PER_BYTE_OF_THE_FILE))
+pub fn peak_of(profile: Profile, file_bytes: u64) -> u64 {
+    let per_two_bytes = match profile {
+        Profile::Light | Profile::Balanced => PEAK_PER_TWO_BYTES_LIGHT_OR_BALANCED,
+        Profile::Max => PEAK_PER_TWO_BYTES_MAX,
+    };
+    PEAK_OF_ANY_FILE.saturating_add(file_bytes.saturating_mul(per_two_bytes) / 2)
 }
 
 pub fn may_start(
@@ -47,17 +56,18 @@ pub fn may_start(
 impl Jobs {
     pub fn at_once(self, threads: usize) -> NonZeroUsize {
         match self {
-            Jobs::Automatic => NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN),
+            Jobs::Automatic(_) => NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN),
             Jobs::AtMost(jobs) => jobs,
         }
     }
 
     pub fn admission(self, threads: usize) -> Admission {
-        let budget = match self {
-            Jobs::Automatic => memory_budget(),
-            Jobs::AtMost(_) => u64::MAX,
+        let (profile, budget) = match self {
+            Jobs::Automatic(profile) => (profile, memory_budget()),
+            Jobs::AtMost(_) => (Profile::default(), u64::MAX),
         };
         Admission {
+            profile,
             budget,
             at_once: self.at_once(threads).get(),
             running: Mutex::default(),
@@ -68,7 +78,7 @@ impl Jobs {
 
 impl Admission {
     pub fn admit(&self, at: usize, file_bytes: u64) -> Admitted<'_> {
-        let peak = peak_of(file_bytes);
+        let peak = peak_of(self.profile, file_bytes);
         let mut running = self
             .turn
             .wait_while(self.running(), |running| {
@@ -103,7 +113,9 @@ impl Drop for Admitted<'_> {
 }
 
 fn memory_budget() -> u64 {
-    available_memory().map_or(BUDGET_WHEN_MEMORY_IS_UNKNOWN, |available| available / 2)
+    available_memory().map_or(BUDGET_WHEN_MEMORY_IS_UNKNOWN, |available| {
+        available / 5 * BUDGET_IN_FIFTHS_OF_AVAILABLE
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -147,40 +159,80 @@ mod tests {
     const GB: u64 = 1_000_000_000;
     const MB: u64 = 1_000_000;
 
-    fn starting_together(sizes: &[u64], budget: u64, at_once: usize) -> usize {
+    fn starting_together(profile: Profile, sizes: &[u64], budget: u64, at_once: usize) -> usize {
         sizes
             .iter()
             .try_fold((0, 0), |(files, peak), &size| {
-                may_start(files, peak, peak_of(size), budget, at_once)
-                    .then(|| (files + 1, peak + peak_of(size)))
+                let more = peak_of(profile, size);
+                may_start(files, peak, more, budget, at_once)
+                    .then(|| (files + 1, peak + more))
                     .ok_or(files)
             })
             .map_or_else(|files| files, |(files, _)| files)
     }
 
     #[test]
+    fn the_estimate_covers_the_measured_peaks_of_each_profile() {
+        assert_eq!(peak_of(Profile::Balanced, 60 * MB), 570 * MB);
+        assert_eq!(peak_of(Profile::Light, 306 * MB), 1_677 * MB);
+        assert_eq!(peak_of(Profile::Balanced, 635 * MB), 3_157_500_000);
+        assert_eq!(peak_of(Profile::Max, 635 * MB), 4_110 * MB);
+    }
+
+    #[test]
     fn small_replays_start_together_up_to_the_number_of_threads() {
-        assert_eq!(starting_together(&[60 * MB; 8], 8 * GB, 6), 6);
-        assert_eq!(starting_together(&[60 * MB; 8], 8 * GB, 12), 8);
-        assert_eq!(starting_together(&[60 * MB; 3], 8 * GB, 1), 1);
+        let balanced = Profile::Balanced;
+        assert_eq!(starting_together(balanced, &[60 * MB; 8], 8 * GB, 6), 6);
+        assert_eq!(starting_together(balanced, &[60 * MB; 8], 8 * GB, 12), 8);
+        assert_eq!(starting_together(balanced, &[60 * MB; 3], 8 * GB, 1), 1);
     }
 
     #[test]
     fn large_replays_start_only_as_many_as_the_memory_budget_holds() {
-        assert_eq!(peak_of(635 * MB), 4_110 * MB);
-        assert_eq!(starting_together(&[635 * MB; 4], 8 * GB, 12), 1);
-        assert_eq!(starting_together(&[306 * MB; 4], 8 * GB, 12), 3);
+        let budget_of_18_gb_available = 18 * GB / 5 * 4;
         assert_eq!(
-            starting_together(&[306 * MB, 60 * MB, 60 * MB], 3 * GB, 12),
+            starting_together(
+                Profile::Balanced,
+                &[306 * MB; 12],
+                budget_of_18_gb_available,
+                12
+            ),
+            8
+        );
+        assert_eq!(
+            starting_together(
+                Profile::Balanced,
+                &[635 * MB; 12],
+                budget_of_18_gb_available,
+                12
+            ),
+            4
+        );
+        assert_eq!(
+            starting_together(Profile::Max, &[635 * MB; 12], budget_of_18_gb_available, 12),
+            3
+        );
+        assert_eq!(
+            starting_together(Profile::Balanced, &[306 * MB, 60 * MB, 60 * MB], 2 * GB, 12),
+            1
+        );
+        assert_eq!(
+            starting_together(
+                Profile::Balanced,
+                &[306 * MB, 60 * MB, 60 * MB],
+                2_500 * MB,
+                12
+            ),
             2
         );
     }
 
     #[test]
     fn a_replay_larger_than_the_whole_budget_still_starts_alone() {
-        assert!(may_start(0, 0, peak_of(2 * GB), GB, 4));
-        assert!(!may_start(1, peak_of(2 * GB), peak_of(MB), GB, 4));
-        assert_eq!(starting_together(&[2 * GB, MB], GB, 4), 1);
+        let huge = peak_of(Profile::Max, 2 * GB);
+        assert!(may_start(0, 0, huge, GB, 4));
+        assert!(!may_start(1, huge, peak_of(Profile::Max, MB), GB, 4));
+        assert_eq!(starting_together(Profile::Max, &[2 * GB, MB], GB, 4), 1);
     }
 
     #[test]
@@ -188,7 +240,7 @@ mod tests {
         let admission =
             Jobs::AtMost(NonZeroUsize::new(3).unwrap_or(NonZeroUsize::MIN)).admission(12);
         assert_eq!((admission.budget, admission.at_once), (u64::MAX, 3));
-        assert_eq!(Jobs::Automatic.at_once(6).get(), 6);
+        assert_eq!(Jobs::Automatic(Profile::Max).at_once(6).get(), 6);
     }
 
     #[test]

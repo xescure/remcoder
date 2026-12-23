@@ -455,7 +455,8 @@ struct PackArgs {
     #[arg(
         long,
         value_name = "N",
-        help = "Files to pack at once [default: automatic, from the cores and the free memory]"
+        help = "Files to pack at once [default: one per worker thread, as long as the memory each \
+                file is expected to need fits in 80% of the memory available at the start]"
     )]
     jobs: Option<NonZeroUsize>,
 }
@@ -972,7 +973,7 @@ fn pack(arguments: PackArgs, output_look: Output) -> Result<Outcome> {
         report_to,
         removing: remove_original,
         threads,
-        jobs: jobs.map_or(Jobs::Automatic, Jobs::AtMost),
+        jobs: jobs.map_or(Jobs::Automatic(options.profile), Jobs::AtMost),
     };
     let target_of =
         |item: &Item| target(item, output.as_deref(), out_dir.as_deref(), with_extension);
@@ -1323,7 +1324,7 @@ fn refuse_a_command_read_as_a_file(files: &[PathBuf]) {
 fn bare_items(items: &[Item], output: Output) -> Result<Outcome> {
     let options = PackOptions::default();
     let batch = Batch {
-        jobs: Jobs::Automatic,
+        jobs: Jobs::Automatic(options.profile),
         ..Batch::to_standard_output(output, BARE_FILES, false, None)
     };
     let file_of = |item: &Item| {
