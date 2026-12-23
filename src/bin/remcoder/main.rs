@@ -1965,20 +1965,26 @@ fn unpack_one(
 }
 
 fn verify_one(input: &Input, flight: &InFlight) -> Result<Done> {
-    let (archive, file, took) = restore(input, flight)?;
-    let sha = hex(&Sha256::digest(&file));
+    flight.doing("reading");
+    let archive = input.read()?;
+    flight.doing(&format!("restoring {}", look::bytes(archive.len() as u64)));
+    let started = Instant::now();
+    let (file, sha256) =
+        archive::verify(&archive).with_context(|| format!("restoring {}", input.name()))?;
+    let took = started.elapsed();
+    let sha = hex(&sha256);
     Ok(Done {
         read: archive.len() as u64,
         written: 0,
         shown: Shown::Verified {
-            file: file.len() as u64,
+            file,
             sha256: sha.clone(),
             took,
         },
         json: json!({
             "input": input.json_name(),
             "ok": true,
-            "restored_bytes": file.len(),
+            "restored_bytes": file,
             "sha256": sha,
         }),
         input_left: InputLeft::Untouched,

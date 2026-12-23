@@ -377,13 +377,25 @@ fn join(
     codec: &mut dyn FrameCodec,
     size: u64,
 ) -> Result<Vec<u8>, UnpackError> {
-    let invalid = |reason: &str| JoinError::invalid(Layer::Container, reason);
     let mut out = Vec::new();
     let reserve = usize::try_from(size).map_err(|_| UnpackError::OutOfMemory(size))?;
     out.try_reserve_exact(reserve)
         .map_err(|_| UnpackError::OutOfMemory(size))?;
+    join_into(columns, level, codec, &mut out, |_| {})?;
+    Ok(out)
+}
+
+fn join_into(
+    columns: &ColumnStore,
+    level: Level,
+    codec: &mut dyn FrameCodec,
+    out: &mut Vec<u8>,
+    mut written: impl FnMut(&mut Vec<u8>),
+) -> Result<(), UnpackError> {
+    let invalid = |reason: &str| JoinError::invalid(Layer::Container, reason);
     let mut reader = ColumnReader::stored(columns);
     out.extend_from_slice(reader.rest(container::column::HEADER)?);
+    written(out);
 
     let mut tick = 0u32;
     let mut pending: Vec<Pending> = Vec::new();
@@ -431,14 +443,16 @@ fn join(
             body,
         });
         if pending.len() == FRAMES_PER_PARALLEL_BATCH {
-            write_frames(&mut out, &pending);
+            write_frames(out, &pending);
+            written(out);
             pending.clear();
         }
     }
-    write_frames(&mut out, &pending);
+    write_frames(out, &pending);
     out.extend_from_slice(reader.rest(container::column::TAIL)?);
+    written(out);
     reader.finish()?;
-    Ok(out)
+    Ok(())
 }
 
 fn write_frames(out: &mut Vec<u8>, frames: &[Pending]) {
@@ -827,6 +841,45 @@ pub fn unpack(archive: &[u8]) -> Result<Vec<u8>, UnpackError> {
     unpack_with(archive, codec::BUILT_IN)
 }
 
+pub fn verify(archive: &[u8]) -> Result<(u64, [u8; 32]), UnpackError> {
+    let parsed = parse(archive)?;
+    let level = parsed.made.level;
+    let mut codec = codec::BUILT_IN(level).ok_or(UnpackError::NoCodec(level))?;
+    let columns = backend::decode(parsed.method, parsed.columns)?;
+    let mut hasher = Sha256::new();
+    let mut restored = 0u64;
+    join_into(
+        &columns,
+        level,
+        codec.as_mut(),
+        &mut Vec::new(),
+        |out: &mut Vec<u8>| {
+            hasher.update(&out[..]);
+            restored += out.len() as u64;
+            out.clear();
+        },
+    )?;
+    let sha256 = hasher.finalize().into();
+    proven(restored, sha256, &parsed)?;
+    Ok((restored, sha256))
+}
+
+fn proven(restored: u64, sha256: [u8; 32], parsed: &Parsed<'_>) -> Result<(), UnpackError> {
+    if restored != parsed.size {
+        return Err(UnpackError::WrongSize {
+            restored,
+            original: parsed.size,
+        });
+    }
+    if sha256 != parsed.sha256 {
+        return Err(UnpackError::WrongHash {
+            restored: hex(&sha256),
+            original: hex(&parsed.sha256),
+        });
+    }
+    Ok(())
+}
+
 pub fn unpack_with(archive: &[u8], codecs: CodecFactory<'_>) -> Result<Vec<u8>, UnpackError> {
     let parsed = parse(archive)?;
     let level = parsed.made.level;
@@ -834,24 +887,13 @@ pub fn unpack_with(archive: &[u8], codecs: CodecFactory<'_>) -> Result<Vec<u8>, 
     let columns = backend::decode(parsed.method, parsed.columns)?;
 
     let file = join(&columns, level, codec.as_mut(), parsed.size)?;
-    if file.len() as u64 != parsed.size {
-        return Err(UnpackError::WrongSize {
-            restored: file.len() as u64,
-            original: parsed.size,
-        });
-    }
-    let restored: [u8; 32] = Sha256::digest(&file).into();
-    if restored != parsed.sha256 {
-        return Err(UnpackError::WrongHash {
-            restored: hex(&restored),
-            original: hex(&parsed.sha256),
-        });
-    }
+    proven(file.len() as u64, Sha256::digest(&file).into(), &parsed)?;
     Ok(file)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::mem::discriminant;
     use std::ops::Range;
 
     use super::*;
@@ -879,9 +921,14 @@ mod tests {
         }
     }
 
+    fn size_and_sha256(file: &[u8]) -> (u64, [u8; 32]) {
+        (file.len() as u64, Sha256::digest(file).into())
+    }
+
     fn round_trip_at_raw_level(file: &[u8]) -> Report {
         let Packed { archive, report } = pack(file, &raw_level()).expect("pack");
         assert_eq!(unpack(&archive).expect("unpack"), file);
+        assert_eq!(verify(&archive).expect("verify"), size_and_sha256(file));
         assert_eq!(report.original, file.len() as u64);
         assert_eq!(report.archive, archive.len() as u64);
         assert_eq!(report.level, Level::Raw);
@@ -1095,7 +1142,20 @@ mod tests {
                 for bit in [0x01, 0x10, 0x80] {
                     let mut bad = archive.clone();
                     bad[i] ^= bit;
-                    match unpack(&bad) {
+                    let unpacked = unpack(&bad);
+                    let claims_more_than_memory =
+                        matches!(unpacked, Err(UnpackError::OutOfMemory(_)));
+                    if !claims_more_than_memory {
+                        assert_eq!(
+                            verify(&bad).map_err(|error| discriminant(&error)),
+                            unpacked
+                                .as_ref()
+                                .map(|file| size_and_sha256(file))
+                                .map_err(discriminant),
+                            "{profile:?}: flip at {i} verified unlike it unpacks"
+                        );
+                    }
+                    match unpacked {
                         Err(_) => {}
                         Ok(restored) => {
                             assert_eq!(
