@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use lzma_rust2::{LzmaOptions, LzmaWriter};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -20,45 +18,185 @@ pub fn lengths_key(key: ColumnKey) -> ColumnKey {
     ColumnKey::new(Layer::Entity, key.id | SERIES_LENGTHS_FLAG)
 }
 
-#[derive(Default)]
+type SiteKey = (ColumnKey, i32, u64);
+
+const NO_HANDLE: u32 = u32::MAX;
+
+struct Entry<T> {
+    site: SiteKey,
+    recent_successors: [u32; 2],
+    value: T,
+}
+
+struct SeriesTable<T> {
+    entries: Vec<Entry<T>>,
+    by_site: FxHashMap<SiteKey, u32>,
+    previous: u32,
+}
+
+impl<T> Default for SeriesTable<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            by_site: FxHashMap::default(),
+            previous: NO_HANDLE,
+        }
+    }
+}
+
+impl<T> SeriesTable<T> {
+    fn is_at(&self, handle: u32, site: &SiteKey) -> bool {
+        self.entries
+            .get(handle as usize)
+            .is_some_and(|e| e.site == *site)
+    }
+
+    fn find(&self, site: &SiteKey) -> Option<u32> {
+        let [first, second] = self
+            .entries
+            .get(self.previous as usize)
+            .map_or([NO_HANDLE; 2], |e| e.recent_successors);
+        match () {
+            () if self.is_at(first, site) => Some(first),
+            () if self.is_at(second, site) => Some(second),
+            () => self.by_site.get(site).copied(),
+        }
+    }
+
+    fn follow(&mut self, handle: u32) {
+        if let Some(e) = self.entries.get_mut(self.previous as usize)
+            && e.recent_successors[0] != handle
+        {
+            e.recent_successors = [handle, e.recent_successors[0]];
+        }
+        self.previous = handle;
+    }
+
+    fn series<E>(
+        &mut self,
+        site: SiteKey,
+        first_met: impl FnOnce(u32) -> Result<T, E>,
+    ) -> Result<Option<&mut T>, E> {
+        let handle = match self.find(&site) {
+            Some(known) => known,
+            None => {
+                let new = self.entries.len() as u32;
+                let value = first_met(new)?;
+                self.entries.push(Entry {
+                    site,
+                    recent_successors: [NO_HANDLE; 2],
+                    value,
+                });
+                self.by_site.insert(site, new);
+                new
+            }
+        };
+        self.follow(handle);
+        Ok(self.value_mut(handle))
+    }
+
+    fn value_mut(&mut self, handle: u32) -> Option<&mut T> {
+        self.entries.get_mut(handle as usize).map(|e| &mut e.value)
+    }
+}
+
 struct StashColumn {
-    series_number: FxHashMap<SeriesKey, u32>,
-    series_leb128_rows_and_count: Vec<(Vec<u8>, u32)>,
-    rows: usize,
+    key: ColumnKey,
     kind: Kind,
+    handles_in_first_appearance_order: Vec<u32>,
+}
+
+#[derive(Default)]
+struct StashSeries {
+    rows: u32,
+    leb128_rows: Vec<u8>,
+}
+
+struct GroupedColumn {
+    kind: Kind,
+    rows_per_series: Vec<u32>,
+    leb128_rows_series_after_series: Vec<u8>,
+}
+
+impl GroupedColumn {
+    fn rows(&self) -> usize {
+        self.rows_per_series.iter().map(|&n| n as usize).sum()
+    }
+
+    fn each_residual(&self, predictor: usize, mut f: impl FnMut(u64)) -> Option<()> {
+        let mut walk = SeriesWalk::new(self.kind, predictor);
+        let mut rest = self.leb128_rows_series_after_series.as_slice();
+        for &n in &self.rows_per_series {
+            walk.next_series();
+            for _ in 0..n {
+                f(walk.encode(varint::take(&mut rest)?));
+            }
+        }
+        Some(())
+    }
+}
+
+impl StashColumn {
+    fn grouped(&self, series: &mut SeriesTable<StashSeries>) -> Option<GroupedColumn> {
+        let mut rows_per_series = Vec::with_capacity(self.handles_in_first_appearance_order.len());
+        let mut packed = Vec::new();
+        for &h in &self.handles_in_first_appearance_order {
+            let one = std::mem::take(series.value_mut(h)?);
+            rows_per_series.push(one.rows);
+            packed.extend_from_slice(&one.leb128_rows);
+        }
+        Some(GroupedColumn {
+            kind: self.kind,
+            rows_per_series,
+            leb128_rows_series_after_series: packed,
+        })
+    }
 }
 
 #[derive(Default)]
 pub struct Stash {
-    columns_in_key_order: BTreeMap<ColumnKey, StashColumn>,
+    columns: Vec<StashColumn>,
+    column_by_key: FxHashMap<ColumnKey, u32>,
+    series: SeriesTable<StashSeries>,
 }
 
 impl Stash {
     pub fn push(&mut self, key: ColumnKey, kind: Kind, series: SeriesKey, value: u64) {
-        let column = self
-            .columns_in_key_order
-            .entry(key)
-            .or_insert_with(|| StashColumn {
-                kind,
-                ..StashColumn::default()
+        let columns = &mut self.columns;
+        let column_by_key = &mut self.column_by_key;
+        let found = self.series.series((key, series.0, series.1), |handle| {
+            let column = *column_by_key.entry(key).or_insert_with(|| {
+                columns.push(StashColumn {
+                    key,
+                    kind,
+                    handles_in_first_appearance_order: Vec::new(),
+                });
+                columns.len() as u32 - 1
             });
-        let next = column.series_leb128_rows_and_count.len() as u32;
-        let at = *column.series_number.entry(series).or_insert(next);
-        if at == next {
-            column.series_leb128_rows_and_count.push((Vec::new(), 0));
-        }
-        if let Some((packed, rows)) = column.series_leb128_rows_and_count.get_mut(at as usize) {
-            varint::write(packed, value);
-            *rows += 1;
-            column.rows += 1;
+            if let Some(c) = columns.get_mut(column as usize) {
+                c.handles_in_first_appearance_order.push(handle);
+            }
+            Ok::<_, std::convert::Infallible>(StashSeries::default())
+        });
+        if let Ok(Some(series)) = found {
+            varint::write(&mut series.leb128_rows, value);
+            series.rows += 1;
         }
     }
 
     pub fn finish(&mut self, out: &mut dyn ColumnWriter) -> Result<(), SplitError> {
-        let columns: Vec<(ColumnKey, StashColumn)> = std::mem::take(&mut self.columns_in_key_order)
-            .into_iter()
-            .collect();
-        let finished: Vec<(ColumnKey, Finished)> = columns
+        let corrupt = || SplitError::unsupported(Layer::Entity, "stashed row does not decode");
+        let mut columns = std::mem::take(&mut self.columns);
+        let mut series = std::mem::take(&mut self.series);
+        self.column_by_key.clear();
+        columns.sort_unstable_by_key(|c| c.key);
+        let grouped: Vec<(ColumnKey, GroupedColumn)> = columns
+            .iter()
+            .map(|c| Some((c.key, c.grouped(&mut series)?)))
+            .collect::<Option<_>>()
+            .ok_or_else(corrupt)?;
+        drop(series);
+        let finished: Vec<(ColumnKey, Finished)> = grouped
             .into_par_iter()
             .map(|(key, column)| Ok((key, Finished::of(column)?)))
             .collect::<Result<_, SplitError>>()?;
@@ -82,30 +220,19 @@ struct Finished {
 }
 
 impl Finished {
-    fn of(column: StashColumn) -> Result<Self, SplitError> {
+    fn of(column: GroupedColumn) -> Result<Self, SplitError> {
         let corrupt = || SplitError::unsupported(Layer::Entity, "stashed row does not decode");
         let predictor = match column.kind.predicts() {
             true => predictor_with_smallest_lzma_sample(&column).ok_or_else(corrupt)?,
             false => 0,
         };
-        let rows_per_series = column
-            .series_leb128_rows_and_count
-            .iter()
-            .map(|&(_, n)| n)
-            .collect();
-        let mut walk = SeriesWalk::new(column.kind, predictor);
         let mut residuals = IntBytes::default();
-        for (packed, _) in column.series_leb128_rows_and_count {
-            walk.next_series();
-            let mut rest = packed.as_slice();
-            while !rest.is_empty() {
-                let row = varint::take(&mut rest).ok_or_else(corrupt)?;
-                residuals.push(walk.encode(row));
-            }
-        }
+        column
+            .each_residual(predictor, |r| residuals.push(r))
+            .ok_or_else(corrupt)?;
         Ok(Self {
             predictor,
-            rows_per_series,
+            rows_per_series: column.rows_per_series,
             residuals,
         })
     }
@@ -123,7 +250,7 @@ fn narrowest_fixed_width(largest: u64) -> usize {
     }
 }
 
-fn predictor_with_smallest_lzma_sample(column: &StashColumn) -> Option<usize> {
+fn predictor_with_smallest_lzma_sample(column: &GroupedColumn) -> Option<usize> {
     let costs = (0..SERIES_PREDICTORS)
         .into_par_iter()
         .map(|predictor| lzma_sample_cost(column, predictor))
@@ -131,8 +258,8 @@ fn predictor_with_smallest_lzma_sample(column: &StashColumn) -> Option<usize> {
     (0..SERIES_PREDICTORS).min_by_key(|&i| (costs[i], i))
 }
 
-fn lzma_sample_cost(column: &StashColumn, predictor: usize) -> Option<usize> {
-    let rows = column.rows;
+fn lzma_sample_cost(column: &GroupedColumn, predictor: usize) -> Option<usize> {
+    let rows = column.rows();
     let windows = PREDICTOR_SAMPLE_WINDOWS_SPREAD_OVER_COLUMN;
     let window = (PREDICTOR_SAMPLE_ROWS / windows).max(1);
     let stretch = (rows / windows).max(1);
@@ -140,19 +267,13 @@ fn lzma_sample_cost(column: &StashColumn, predictor: usize) -> Option<usize> {
     let mut sample: Vec<u64> = Vec::new();
     let mut largest = 0u64;
     let mut row = 0usize;
-    let mut walk = SeriesWalk::new(column.kind, predictor);
-    for (packed, _) in &column.series_leb128_rows_and_count {
-        walk.next_series();
-        let mut rest = packed.as_slice();
-        while !rest.is_empty() {
-            let r = walk.encode(varint::take(&mut rest)?);
-            largest = largest.max(r);
-            if sampled(row) {
-                sample.push(r);
-            }
-            row += 1;
+    column.each_residual(predictor, |r| {
+        largest = largest.max(r);
+        if sampled(row) {
+            sample.push(r);
         }
-    }
+        row += 1;
+    })?;
     let mut leb = Vec::with_capacity(sample.len() * 2);
     sample.iter().for_each(|&r| varint::write(&mut leb, r));
     let width = narrowest_fixed_width(largest);
@@ -189,7 +310,7 @@ struct Loaded {
 pub struct Grouped {
     columns: Vec<Loaded>,
     by_key: FxHashMap<ColumnKey, u32>,
-    cursors_per_entity: FxHashMap<i32, FxHashMap<(ColumnKey, u64), Cursor>>,
+    cursors: SeriesTable<Cursor>,
 }
 
 impl Grouped {
@@ -225,22 +346,24 @@ impl Grouped {
     }
 
     fn cursor_of_series_met_first(
-        &mut self,
+        columns: &mut Vec<Loaded>,
+        by_key: &mut FxHashMap<ColumnKey, u32>,
         cols: &mut ColumnReader<'_>,
         key: ColumnKey,
         kind: Kind,
     ) -> Result<Cursor, WalkError> {
-        let column = match self.by_key.get(&key) {
+        let column = match by_key.get(&key) {
             Some(&c) => c,
             None => {
-                let c = self.columns.len() as u32;
-                self.columns
-                    .push(Self::load(cols, key, kind).map_err(WalkError::Read)?);
-                self.by_key.insert(key, c);
+                let c = columns.len() as u32;
+                columns.push(Self::load(cols, key, kind).map_err(WalkError::Read)?);
+                by_key.insert(key, c);
                 c
             }
         };
-        let loaded = &mut self.columns[column as usize];
+        let loaded = columns
+            .get_mut(column as usize)
+            .ok_or(WalkError::Read(JoinError::Exhausted(key)))?;
         let at = loaded.series_numbered_in_first_appearance_order as usize;
         loaded.series_numbered_in_first_appearance_order += 1;
         let &(offset, left) = loaded
@@ -262,22 +385,14 @@ impl Grouped {
         series: SeriesKey,
     ) -> Result<u64, WalkError> {
         let exhausted = || WalkError::Read(JoinError::Exhausted(key));
-        let (ent, slot) = series;
-        let found = self
-            .cursors_per_entity
-            .get_mut(&ent)
-            .and_then(|e| e.get_mut(&(key, slot)));
-        let cursor = match found {
-            Some(cursor) => cursor,
-            None => {
-                let cursor = self.cursor_of_series_met_first(cols, key, kind)?;
-                self.cursors_per_entity
-                    .entry(ent)
-                    .or_default()
-                    .entry((key, slot))
-                    .or_insert(cursor)
-            }
-        };
+        let columns = &mut self.columns;
+        let by_key = &mut self.by_key;
+        let cursor = self
+            .cursors
+            .series((key, series.0, series.1), |_| {
+                Self::cursor_of_series_met_first(columns, by_key, cols, key, kind)
+            })?
+            .ok_or_else(exhausted)?;
         if cursor.left == 0 {
             return Err(exhausted());
         }
@@ -338,6 +453,48 @@ mod tests {
             assert_eq!(
                 grouped
                     .take(&mut reader, a, Kind::default(), s)
+                    .expect("row"),
+                v
+            );
+        }
+        reader.finish().expect("all read");
+    }
+
+    #[test]
+    fn rows_come_back_when_the_order_of_series_changes_from_tick_to_tick() {
+        let keys = [7, 8, 9].map(|id| ColumnKey::new(Layer::Entity, id));
+        let mut state = 1u64;
+        let arrivals: Vec<(ColumnKey, SeriesKey, u64)> = (0..300u64)
+            .flat_map(|tick| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let skip = state >> 61;
+                let reversed = tick % 3 == 0;
+                (0..8u64)
+                    .filter(move |&i| i != skip)
+                    .map(move |i| if reversed { 7 - i } else { i })
+                    .map(move |i| {
+                        (
+                            keys[(i % 3) as usize],
+                            ((i / 2) as i32, i % 2),
+                            tick * 8 + i,
+                        )
+                    })
+            })
+            .collect();
+        let mut stash = Stash::default();
+        arrivals
+            .iter()
+            .for_each(|&(k, s, v)| stash.push(k, Kind::default(), s, v));
+        let mut cols = Columns::default();
+        stash.finish(&mut cols).expect("finish");
+        let mut reader = ColumnReader::new(&cols);
+        let mut grouped = Grouped::default();
+        for &(k, s, v) in &arrivals {
+            assert_eq!(
+                grouped
+                    .take(&mut reader, k, Kind::default(), s)
                     .expect("row"),
                 v
             );
