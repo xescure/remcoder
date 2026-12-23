@@ -98,7 +98,7 @@ fn packs_at_once_on_one_pool_give_the_archives_of_packs_alone_at_any_pool_size()
         let alone: Vec<Vec<u8>> = pool(1).install(|| files.iter().map(archive).collect());
         for (threads, at_once) in [(1, 2), (2, 4), (3, 2), (7, 3)] {
             let at_once = NonZeroUsize::new(at_once).unwrap();
-            let together = several_at_once(&files, at_once, &pool(threads), |_, _| (), archive);
+            let together = several_at_once(&files, at_once, &[pool(threads)], |_, _| (), archive);
             assert_eq!(
                 together, alone,
                 "{profile:?}, {threads} threads, {at_once} at once"
@@ -456,7 +456,7 @@ fn command_line_documents_itself() {
     unpack_documents.extend(documents.into_iter().skip(2));
     for document in &unpack_documents {
         let plain = with_roff_hyphens_unescaped(document);
-        for expected in ["remove-archive", "color", "details"] {
+        for expected in ["remove-archive", "color", "details", "jobs"] {
             assert!(plain.contains(expected), "{expected} in {plain}");
         }
     }
@@ -467,6 +467,7 @@ fn command_line_documents_itself() {
             for expected in ["--color", "--details"] {
                 assert!(plain.contains(expected), "{command}: {expected} in {plain}");
             }
+            assert_eq!(plain.contains("--jobs"), command == "verify", "{plain}");
         }
     }
     let top = with_roff_hyphens_unescaped(&run(&["--help"]).stdout);
@@ -971,6 +972,131 @@ fn a_folder_packed_several_at_once_gives_the_archives_and_counts_of_one_at_a_tim
 
     let ran = run(&["pack", &path("folder"), "--jobs", "0"]);
     assert_eq!(ran.code, USAGE_ERROR, "{}", ran.stderr);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_folder_verified_or_unpacked_several_at_once_gives_the_results_of_one_at_a_time() {
+    let (replay, _) = made_up_replay();
+    let (dir, path) = scratch("cli-restore-jobs");
+    fs::create_dir(path("folder")).unwrap();
+    let names = ["a", "b", "c", "d", "e"];
+    let file_of = |at: usize| &replay[..replay.len() * (at + 1) / names.len()];
+    for (at, name) in names.iter().enumerate() {
+        fs::write(path(&format!("folder/{name}.dem")), file_of(at)).unwrap();
+    }
+    let ran = run(&["pack", &path("folder"), "--out-dir", &path("archives")]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+
+    let archives = path("archives");
+    let verify_folder = |jobs: &[&str]| {
+        let ran = run(&[&["verify", &archives, "--threads", "3", "--json"], jobs].concat());
+        (ran.code, json_lines_by_input(&ran.stdout), ran.stderr)
+    };
+    let unpack_folder = |jobs: &[&str]| {
+        let restored = path("restored");
+        let _ = fs::remove_dir_all(&restored);
+        let mut arguments = vec!["unpack", &archives, "--out-dir", &restored];
+        arguments.extend(["--threads", "3", "--json"]);
+        arguments.extend(jobs);
+        let ran = run(&arguments);
+        (ran.code, json_lines_by_input(&ran.stdout), ran.stderr)
+    };
+    let one_at_a_time: &[&str] = &["--jobs", "1"];
+    let several_at_once: [&[&str]; 2] = [&["--jobs", "3"], &[]];
+    let assert_restored = |line: &serde_json::Value, at: usize| {
+        assert_eq!(line["ok"], true, "{line}");
+        assert_eq!(line["restored_bytes"], file_of(at).len());
+        let sha256 = remcoder::archive::hex(&Sha256::digest(file_of(at)));
+        assert_eq!(line["sha256"], sha256);
+    };
+    let assert_files_restored = |expected: &[usize]| {
+        let restored: Vec<String> = expected
+            .iter()
+            .map(|&at| format!("{}.dem", names[at]))
+            .collect();
+        assert_eq!(listing(&dir.join("restored")), restored);
+        for &at in expected {
+            let file = fs::read(path(&format!("restored/{}.dem", names[at]))).unwrap();
+            assert_eq!(file, file_of(at));
+        }
+    };
+
+    let (code, verified, _) = verify_folder(one_at_a_time);
+    assert_eq!((code, verified.len()), (0, names.len()));
+    let (code, unpacked, _) = unpack_folder(one_at_a_time);
+    assert_eq!((code, unpacked.len()), (0, names.len()));
+    for at in 0..names.len() {
+        assert_restored(&verified[at], at);
+        assert_restored(&unpacked[at], at);
+    }
+    for jobs in several_at_once {
+        let (code, lines, stderr) = verify_folder(jobs);
+        assert_eq!((code, &lines), (0, &verified), "{stderr}");
+        assert!(stderr.contains("5 restore exactly"), "{stderr}");
+        let (code, lines, stderr) = unpack_folder(jobs);
+        assert_eq!((code, &lines), (0, &unpacked), "{stderr}");
+        assert!(stderr.contains("5 restored"), "{stderr}");
+        assert_files_restored(&[0, 1, 2, 3, 4]);
+    }
+
+    let damaged_at = 2;
+    let damaged = path("archives/c.dem.remc");
+    let mut bytes = fs::read(&damaged).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&damaged, bytes).unwrap();
+    let (code, verified, _) = verify_folder(one_at_a_time);
+    assert_eq!(code, DAMAGED_OR_NOT_AN_ARCHIVE);
+    let (code, unpacked, _) = unpack_folder(one_at_a_time);
+    assert_eq!(code, DAMAGED_OR_NOT_AN_ARCHIVE);
+    for lines in [&verified, &unpacked] {
+        assert_eq!(lines.len(), names.len());
+        for (at, line) in lines.iter().enumerate() {
+            if at == damaged_at {
+                assert_eq!(line["ok"], false, "{line}");
+                assert_eq!(line["exit_code"], DAMAGED_OR_NOT_AN_ARCHIVE);
+            } else {
+                assert_restored(line, at);
+            }
+        }
+    }
+    for jobs in several_at_once {
+        let (code, lines, stderr) = verify_folder(jobs);
+        assert_eq!((code, &lines), (DAMAGED_OR_NOT_AN_ARCHIVE, &verified));
+        assert!(
+            stderr.contains("4 restore exactly") && stderr.contains("1 failed"),
+            "{stderr}"
+        );
+        let (code, lines, stderr) = unpack_folder(jobs);
+        assert_eq!((code, &lines), (DAMAGED_OR_NOT_AN_ARCHIVE, &unpacked));
+        assert!(
+            stderr.contains("4 restored") && stderr.contains("1 failed"),
+            "{stderr}"
+        );
+        assert_files_restored(&[0, 1, 3, 4]);
+    }
+
+    let again = run(&[
+        "unpack",
+        &archives,
+        "--out-dir",
+        &path("restored"),
+        "--json",
+    ]);
+    assert_eq!(again.code, DAMAGED_OR_NOT_AN_ARCHIVE, "{}", again.stderr);
+    let inputs: Vec<String> = json_lines(&again.stdout)
+        .iter()
+        .map(|line| line["input"].as_str().unwrap().to_owned())
+        .collect();
+    let skipped_in_input_order_then_the_one_with_work =
+        ["a", "b", "d", "e", "c"].map(|name| path(&format!("archives/{name}.dem.remc")));
+    assert_eq!(inputs, skipped_in_input_order_then_the_one_with_work);
+
+    for command in ["verify", "unpack"] {
+        let ran = run(&[command, &archives, "--jobs", "0"]);
+        assert_eq!(ran.code, USAGE_ERROR, "{}", ran.stderr);
+    }
     fs::remove_dir_all(&dir).unwrap();
 }
 

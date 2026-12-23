@@ -21,6 +21,7 @@ pub const MAGIC: &[u8; 8] = b"REMCODER";
 pub const WRITTEN_BY: &str = env!("CARGO_PKG_VERSION");
 
 const FRAMES_PER_PARALLEL_BATCH: usize = 4096;
+pub const ORIGINAL_SIZE_IS_WITHIN: usize = 256;
 
 const VERIFIED: u8 = 1;
 const NOT_VERIFIED: u8 = 2;
@@ -377,13 +378,25 @@ fn join(
     codec: &mut dyn FrameCodec,
     size: u64,
 ) -> Result<Vec<u8>, UnpackError> {
-    let invalid = |reason: &str| JoinError::invalid(Layer::Container, reason);
     let mut out = Vec::new();
     let reserve = usize::try_from(size).map_err(|_| UnpackError::OutOfMemory(size))?;
     out.try_reserve_exact(reserve)
         .map_err(|_| UnpackError::OutOfMemory(size))?;
+    join_into(columns, level, codec, &mut out, |_| {})?;
+    Ok(out)
+}
+
+fn join_into(
+    columns: &ColumnStore,
+    level: Level,
+    codec: &mut dyn FrameCodec,
+    out: &mut Vec<u8>,
+    mut written: impl FnMut(&mut Vec<u8>),
+) -> Result<(), UnpackError> {
+    let invalid = |reason: &str| JoinError::invalid(Layer::Container, reason);
     let mut reader = ColumnReader::stored(columns);
     out.extend_from_slice(reader.rest(container::column::HEADER)?);
+    written(out);
 
     let mut tick = 0u32;
     let mut pending: Vec<Pending> = Vec::new();
@@ -431,14 +444,16 @@ fn join(
             body,
         });
         if pending.len() == FRAMES_PER_PARALLEL_BATCH {
-            write_frames(&mut out, &pending);
+            write_frames(out, &pending);
+            written(out);
             pending.clear();
         }
     }
-    write_frames(&mut out, &pending);
+    write_frames(out, &pending);
     out.extend_from_slice(reader.rest(container::column::TAIL)?);
+    written(out);
     reader.finish()?;
-    Ok(out)
+    Ok(())
 }
 
 fn write_frames(out: &mut Vec<u8>, frames: &[Pending]) {
@@ -659,6 +674,17 @@ fn parse(archive: &[u8]) -> Result<Parsed<'_>, UnpackError> {
     })
 }
 
+pub fn original_size(start_of_archive: &[u8]) -> Option<u64> {
+    let (&container_version, mut rest) = start_of_archive.strip_prefix(MAGIC)?.split_first()?;
+    if container_version != CONTAINER_VERSION {
+        return None;
+    }
+    std::iter::from_fn(|| format::next_section(&mut rest))
+        .find(|section| section.tag == Tag::Original.code())
+        .and_then(|section| original(section.payload).ok())
+        .map(|(size, _)| size)
+}
+
 pub fn inspect(archive: &[u8]) -> Result<Info, UnpackError> {
     let parsed = parse(archive)?;
     Ok(Info {
@@ -792,12 +818,12 @@ pub fn pack(file: &[u8], options: &PackOptions<'_>) -> Result<Packed, PackError>
 pub fn several_at_once<F: Sync, A, R: Send>(
     files: &[F],
     at_once: NonZeroUsize,
-    pool: &ThreadPool,
+    pools_shared_by_the_files: &[ThreadPool],
     admit: impl Fn(usize, &F) -> A + Sync,
     each: impl Fn(&F) -> R + Sync,
 ) -> Vec<R> {
     let next = AtomicUsize::new(0);
-    let lane = || {
+    let lane = |pool: &ThreadPool| {
         std::iter::from_fn(|| {
             let at = next.fetch_add(1, Ordering::Relaxed);
             files.get(at).map(|file| {
@@ -808,8 +834,11 @@ pub fn several_at_once<F: Sync, A, R: Send>(
         .collect::<Vec<_>>()
     };
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let lanes: Vec<_> = (0..at_once.get().min(files.len()))
-            .map(|_| scope.spawn(lane))
+        let lanes: Vec<_> = pools_shared_by_the_files
+            .iter()
+            .cycle()
+            .take(at_once.get().min(files.len()))
+            .map(|pool| scope.spawn(move || lane(pool)))
             .collect();
         lanes
             .into_iter()
@@ -827,6 +856,45 @@ pub fn unpack(archive: &[u8]) -> Result<Vec<u8>, UnpackError> {
     unpack_with(archive, codec::BUILT_IN)
 }
 
+pub fn verify(archive: &[u8]) -> Result<(u64, [u8; 32]), UnpackError> {
+    let parsed = parse(archive)?;
+    let level = parsed.made.level;
+    let mut codec = codec::BUILT_IN(level).ok_or(UnpackError::NoCodec(level))?;
+    let columns = backend::decode(parsed.method, parsed.columns)?;
+    let mut hasher = Sha256::new();
+    let mut restored = 0u64;
+    join_into(
+        &columns,
+        level,
+        codec.as_mut(),
+        &mut Vec::new(),
+        |out: &mut Vec<u8>| {
+            hasher.update(&out[..]);
+            restored += out.len() as u64;
+            out.clear();
+        },
+    )?;
+    let sha256 = hasher.finalize().into();
+    proven(restored, sha256, &parsed)?;
+    Ok((restored, sha256))
+}
+
+fn proven(restored: u64, sha256: [u8; 32], parsed: &Parsed<'_>) -> Result<(), UnpackError> {
+    if restored != parsed.size {
+        return Err(UnpackError::WrongSize {
+            restored,
+            original: parsed.size,
+        });
+    }
+    if sha256 != parsed.sha256 {
+        return Err(UnpackError::WrongHash {
+            restored: hex(&sha256),
+            original: hex(&parsed.sha256),
+        });
+    }
+    Ok(())
+}
+
 pub fn unpack_with(archive: &[u8], codecs: CodecFactory<'_>) -> Result<Vec<u8>, UnpackError> {
     let parsed = parse(archive)?;
     let level = parsed.made.level;
@@ -834,24 +902,13 @@ pub fn unpack_with(archive: &[u8], codecs: CodecFactory<'_>) -> Result<Vec<u8>, 
     let columns = backend::decode(parsed.method, parsed.columns)?;
 
     let file = join(&columns, level, codec.as_mut(), parsed.size)?;
-    if file.len() as u64 != parsed.size {
-        return Err(UnpackError::WrongSize {
-            restored: file.len() as u64,
-            original: parsed.size,
-        });
-    }
-    let restored: [u8; 32] = Sha256::digest(&file).into();
-    if restored != parsed.sha256 {
-        return Err(UnpackError::WrongHash {
-            restored: hex(&restored),
-            original: hex(&parsed.sha256),
-        });
-    }
+    proven(file.len() as u64, Sha256::digest(&file).into(), &parsed)?;
     Ok(file)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::mem::discriminant;
     use std::ops::Range;
 
     use super::*;
@@ -879,9 +936,14 @@ mod tests {
         }
     }
 
+    fn size_and_sha256(file: &[u8]) -> (u64, [u8; 32]) {
+        (file.len() as u64, Sha256::digest(file).into())
+    }
+
     fn round_trip_at_raw_level(file: &[u8]) -> Report {
         let Packed { archive, report } = pack(file, &raw_level()).expect("pack");
         assert_eq!(unpack(&archive).expect("unpack"), file);
+        assert_eq!(verify(&archive).expect("verify"), size_and_sha256(file));
         assert_eq!(report.original, file.len() as u64);
         assert_eq!(report.archive, archive.len() as u64);
         assert_eq!(report.level, Level::Raw);
@@ -1067,6 +1129,19 @@ mod tests {
     }
 
     #[test]
+    fn the_original_size_is_read_from_the_start_of_an_archive_alone() {
+        let file = frames_of_every_kind();
+        let archive = pack(&file, &raw_level()).unwrap().archive;
+        let end = payload_of(&archive, Tag::Original).end;
+        assert!(end <= ORIGINAL_SIZE_IS_WITHIN);
+        assert_eq!(original_size(&archive[..end]), Some(file.len() as u64));
+        assert_eq!(original_size(&archive), Some(file.len() as u64));
+        assert_eq!(original_size(&archive[..end - 1]), None);
+        assert_eq!(original_size(&file), None);
+        assert_eq!(original_size(b""), None);
+    }
+
+    #[test]
     fn sections_are_rebuilt_byte_for_byte() {
         let archive = pack(&frames_of_every_kind(), &raw_level()).unwrap().archive;
         assert_eq!(rebuilt(&archive, |_| {}), archive);
@@ -1095,7 +1170,20 @@ mod tests {
                 for bit in [0x01, 0x10, 0x80] {
                     let mut bad = archive.clone();
                     bad[i] ^= bit;
-                    match unpack(&bad) {
+                    let unpacked = unpack(&bad);
+                    let claims_more_than_memory =
+                        matches!(unpacked, Err(UnpackError::OutOfMemory(_)));
+                    if !claims_more_than_memory {
+                        assert_eq!(
+                            verify(&bad).map_err(|error| discriminant(&error)),
+                            unpacked
+                                .as_ref()
+                                .map(|file| size_and_sha256(file))
+                                .map_err(discriminant),
+                            "{profile:?}: flip at {i} verified unlike it unpacks"
+                        );
+                    }
+                    match unpacked {
                         Err(_) => {}
                         Ok(restored) => {
                             assert_eq!(
