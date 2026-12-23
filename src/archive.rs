@@ -794,17 +794,21 @@ pub fn pack(file: &[u8], options: &PackOptions<'_>) -> Result<Packed, PackError>
     Err(PackError::NothingRestores(stepped_down))
 }
 
-pub fn several_at_once<F: Sync, R: Send>(
+pub fn several_at_once<F: Sync, A, R: Send>(
     files: &[F],
     at_once: NonZeroUsize,
     pool: &ThreadPool,
+    admit: impl Fn(usize, &F) -> A + Sync,
     each: impl Fn(&F) -> R + Sync,
 ) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let lane = || {
         std::iter::from_fn(|| {
             let at = next.fetch_add(1, Ordering::Relaxed);
-            files.get(at).map(|file| (at, pool.install(|| each(file))))
+            files.get(at).map(|file| {
+                let _admitted = admit(at, file);
+                (at, pool.install(|| each(file)))
+            })
         })
         .collect::<Vec<_>>()
     };

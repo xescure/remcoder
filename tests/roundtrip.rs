@@ -98,7 +98,7 @@ fn packs_at_once_on_one_pool_give_the_archives_of_packs_alone_at_any_pool_size()
         let alone: Vec<Vec<u8>> = pool(1).install(|| files.iter().map(archive).collect());
         for (threads, at_once) in [(1, 2), (2, 4), (3, 2), (7, 3)] {
             let at_once = NonZeroUsize::new(at_once).unwrap();
-            let together = several_at_once(&files, at_once, &pool(threads), archive);
+            let together = several_at_once(&files, at_once, &pool(threads), |_, _| (), archive);
             assert_eq!(
                 together, alone,
                 "{profile:?}, {threads} threads, {at_once} at once"
