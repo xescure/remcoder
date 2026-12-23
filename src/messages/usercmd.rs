@@ -246,7 +246,7 @@ impl<E: EntityCodec> MessageCodec<E> {
     pub(super) fn split_user_commands(
         &mut self,
         payload: &[u8],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<bool, SplitError> {
         let schema = schema_id("CCitadelUserCmdPB");
         let Ok(fields) = wire::read_message(payload) else {
@@ -295,7 +295,12 @@ impl<E: EntityCodec> MessageCodec<E> {
 }
 
 impl State {
-    fn emit(&mut self, c: &Command<'_>, tick: u64, out: &mut Columns) -> Result<(), SplitError> {
+    fn emit(
+        &mut self,
+        c: &Command<'_>,
+        tick: u64,
+        out: &mut dyn ColumnWriter,
+    ) -> Result<(), SplitError> {
         c.tags
             .iter()
             .try_for_each(|t| out.push_int(outer(Outer::Tags), *t))?;
@@ -440,7 +445,7 @@ fn emit_inner(
     path: Path,
     slot: &mut Slot,
     cmd_number: Option<u64>,
-    out: &mut Columns,
+    out: &mut dyn ColumnWriter,
 ) -> Result<(), SplitError> {
     for (number, node) in tree {
         let at = path.field(*number);

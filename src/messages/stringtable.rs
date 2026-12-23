@@ -359,7 +359,7 @@ impl<E: EntityCodec> MessageCodec<E> {
     pub(super) fn split_string_update(
         &mut self,
         payload: &[u8],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<bool, SplitError> {
         let Some(o) = read_outer(payload) else {
             return Ok(false);
@@ -386,7 +386,7 @@ impl<E: EntityCodec> MessageCodec<E> {
         o: &Outer<'_>,
         u: &Update,
         t: &mut Table,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         out.push_int(keys::key(Kind::Form, TOP, Path::ROOT), MODELLED_FORM)?;
         for tag in &o.tags {
@@ -642,7 +642,7 @@ fn small(v: u64) -> Result<u32, JoinError> {
     u32::try_from(v).map_err(|_| bad("string table value out of range"))
 }
 
-fn push_bytes(out: &mut Columns, p: Path, c: Col, b: &[u8]) -> Result<(), SplitError> {
+fn push_bytes(out: &mut dyn ColumnWriter, p: Path, c: Col, b: &[u8]) -> Result<(), SplitError> {
     out.push_int(col(p, Kind::Len, c), b.len() as u64)?;
     out.push_bytes(col(p, Kind::Bytes, c), b)
 }
