@@ -39,11 +39,10 @@ pub struct WalkState {
     live_entity_by_slot: Vec<Option<Live>>,
     new_entities_by_slot: Vec<u32>,
     group_by_name_in_first_appearance_order: FxHashMap<String, u32>,
-    value_group_by_class_and_path: FxHashMap<(i32, u64), u32>,
+    value_group_and_role_by_class_and_path: FxHashMap<(i32, u64), (u32, CrossFieldRole)>,
     path_op_group_by_class: FxHashMap<i32, u32>,
-    reused_path_buffer: Vec<FieldPath>,
+    reused_path_buffer: Vec<(FieldPath, Option<u64>)>,
     pub payload_bit_lengths: Vec<u32>,
-    cross_field_role_by_group: FxHashMap<u32, CrossFieldRole>,
     latest_eye_angles_by_entity: FxHashMap<i32, [Option<(u64, u32)>; 3]>,
 }
 
@@ -80,9 +79,9 @@ impl ComponentValues {
         Some(shifted & super::bits::mask(bits))
     }
 
-    fn read(
+    fn read<I: BitIo + ?Sized>(
         &mut self,
-        io: &mut dyn BitIo,
+        io: &mut I,
         site: Site,
         comp: u16,
         bits: u32,
@@ -101,7 +100,7 @@ impl ComponentValues {
 
 impl WalkState {
     pub fn schema_changed(&mut self) {
-        self.value_group_by_class_and_path.clear();
+        self.value_group_and_role_by_class_and_path.clear();
     }
 
     fn intern(&mut self, name: String) -> u32 {
@@ -124,8 +123,8 @@ struct Live {
     serial: u64,
 }
 
-pub fn walk_packet_entities(
-    io: &mut dyn BitIo,
+pub fn walk_packet_entities<I: BitIo + ?Sized>(
+    io: &mut I,
     state: &mut WalkState,
     schema: &Schema<'_>,
     msg: &PacketEntities,
@@ -136,6 +135,7 @@ pub fn walk_packet_entities(
         return Err(WalkError::LimitExceeded);
     }
     let mut index: i64 = -1;
+    let mut classes = ClassesMet::default();
     state.payload_bit_lengths.clear();
     for _ in 0..updates {
         index += i64::from(io.ubitvar(Site::new(Fixed::IndexDelta as u32, 0))?) + 1;
@@ -160,13 +160,8 @@ pub fn walk_packet_entities(
                         state.new_entities_by_slot[slot].wrapping_add(1);
                 }
                 let start = io.position();
-                walk_update(
-                    io,
-                    state,
-                    schema,
-                    slot_and_generation(state, slot),
-                    class_id,
-                )?;
+                let class = classes.of(class_id, schema, state)?;
+                walk_update(io, state, class, slot_and_generation(state, slot))?;
                 state
                     .payload_bit_lengths
                     .push((io.position() - start) as u32);
@@ -180,13 +175,8 @@ pub fn walk_packet_entities(
                         .ok_or(WalkError::UnknownEntity)?
                         .class_id;
                     let start = io.position();
-                    walk_update(
-                        io,
-                        state,
-                        schema,
-                        slot_and_generation(state, slot),
-                        class_id,
-                    )?;
+                    let class = classes.of(class_id, schema, state)?;
+                    walk_update(io, state, class, slot_and_generation(state, slot))?;
                     state
                         .payload_bit_lengths
                         .push((io.position() - start) as u32);
@@ -206,29 +196,78 @@ fn slot_and_generation(state: &WalkState, slot: usize) -> i32 {
 
 const PARTS_PER_PATH_OP: u16 = 64;
 
-fn walk_update(
-    io: &mut dyn BitIo,
-    state: &mut WalkState,
-    schema: &Schema<'_>,
-    ent: i32,
-    class_id: i32,
-) -> Result<(), WalkError> {
-    let name = schema
-        .classes
-        .name_by_id(class_id)
-        .ok_or(WalkError::UnknownClass)?;
-    let serializer = schema
-        .serializers
-        .get(name)
-        .ok_or(WalkError::UnknownClass)?;
-    let path_group = match state.path_op_group_by_class.get(&class_id) {
-        Some(&group) => group,
-        None => {
-            let group = state.intern(format!("{name}/paths"));
-            state.path_op_group_by_class.insert(class_id, group);
-            group
+#[derive(Clone, Copy)]
+struct Class<'a> {
+    id: i32,
+    name: &'a str,
+    serializer: &'a Serializer,
+    path_group: u32,
+}
+
+const CLASSES_REMEMBERED: usize = 64;
+
+struct ClassesMet<'a> {
+    by_id_modulo: [Option<Class<'a>>; CLASSES_REMEMBERED],
+}
+
+impl Default for ClassesMet<'_> {
+    fn default() -> Self {
+        Self {
+            by_id_modulo: [None; CLASSES_REMEMBERED],
         }
-    };
+    }
+}
+
+impl<'a> ClassesMet<'a> {
+    fn of(
+        &mut self,
+        id: i32,
+        schema: &Schema<'a>,
+        state: &mut WalkState,
+    ) -> Result<Class<'a>, WalkError> {
+        let slot = id.rem_euclid(CLASSES_REMEMBERED as i32) as usize;
+        if let Some(class) = self.by_id_modulo[slot].filter(|class| class.id == id) {
+            return Ok(class);
+        }
+        let name = schema
+            .classes
+            .name_by_id(id)
+            .ok_or(WalkError::UnknownClass)?;
+        let serializer = schema
+            .serializers
+            .get(name)
+            .ok_or(WalkError::UnknownClass)?;
+        let path_group = match state.path_op_group_by_class.get(&id) {
+            Some(&group) => group,
+            None => {
+                let group = state.intern(format!("{name}/paths"));
+                state.path_op_group_by_class.insert(id, group);
+                group
+            }
+        };
+        let class = Class {
+            id,
+            name,
+            serializer,
+            path_group,
+        };
+        self.by_id_modulo[slot] = Some(class);
+        Ok(class)
+    }
+}
+
+fn walk_update<I: BitIo + ?Sized>(
+    io: &mut I,
+    state: &mut WalkState,
+    class: Class<'_>,
+    ent: i32,
+) -> Result<(), WalkError> {
+    let Class {
+        id: class_id,
+        name,
+        serializer,
+        path_group,
+    } = class;
     let op_site = Site {
         ent,
         ..Site::new(path_group, 0)
@@ -237,8 +276,8 @@ fn walk_update(
     let mut paths = std::mem::take(&mut state.reused_path_buffer);
     paths.clear();
     let mut fp = FieldPath::default();
+    let mut preceding_path = fp.try_pack().unwrap_or(u64::MAX);
     let walked = loop {
-        let preceding_path = fp.try_pack().unwrap_or(u64::MAX);
         let op_site = Site {
             stored_per_series: true,
             is_field_value: false,
@@ -262,23 +301,27 @@ fn walk_update(
         if paths.len() >= max_paths {
             break Err(WalkError::LimitExceeded);
         }
-        paths.push(fp);
+        let packed = fp.try_pack();
+        paths.push((fp, packed));
+        preceding_path = packed.unwrap_or(u64::MAX);
     };
     let result = walked.and_then(|()| {
-        paths.iter().try_for_each(|fp| {
-            let key = fp.try_pack().ok_or(WalkError::BadFieldPath)?;
+        paths.iter().try_for_each(|(fp, packed)| {
+            let key = packed.ok_or(WalkError::BadFieldPath)?;
             let field = resolve_field_path(serializer, fp)?;
-            let group = match state.value_group_by_class_and_path.get(&(class_id, key)) {
-                Some(&group) => group,
+            let (group, role) = match state
+                .value_group_and_role_by_class_and_path
+                .get(&(class_id, key))
+            {
+                Some(&known) => known,
                 None => {
                     let field = field_name_with_array_indices_as_hash(serializer, key)?;
                     let group = state.intern(format!("{name}.{field}"));
-                    let role = CrossFieldRole::of(&field);
-                    state.cross_field_role_by_group.insert(group, role);
+                    let known = (group, CrossFieldRole::of(&field));
                     state
-                        .value_group_by_class_and_path
-                        .insert((class_id, key), group);
-                    group
+                        .value_group_and_role_by_class_and_path
+                        .insert((class_id, key), known);
+                    known
                 }
             };
             let site = Site {
@@ -292,11 +335,6 @@ fn walk_update(
                 num: Num::ModularUint,
                 cross_field_prediction: None,
             };
-            let role = state
-                .cross_field_role_by_group
-                .get(&group)
-                .copied()
-                .unwrap_or(CrossFieldRole::None);
             let decoder = &field.metadata.decoder;
             if role == CrossFieldRole::None {
                 return walk_value(io, decoder, site, 0, &mut ComponentValues::default());
@@ -375,7 +413,7 @@ fn at(site: Site, comp: u16, role: u16) -> Site {
     site.with_part(PARTS_PER_COMPONENT * comp + role)
 }
 
-fn walk_coord(io: &mut dyn BitIo, site: Site, comp: u16) -> Result<(), WalkError> {
+fn walk_coord<I: BitIo + ?Sized>(io: &mut I, site: Site, comp: u16) -> Result<(), WalkError> {
     let has_int = io.bits(at(site, comp, role::COORD_HAS_INT), 1)? == 1;
     let has_frac = io.bits(at(site, comp, role::COORD_HAS_FRAC), 1)? == 1;
     if has_int || has_frac {
@@ -390,18 +428,18 @@ fn walk_coord(io: &mut dyn BitIo, site: Site, comp: u16) -> Result<(), WalkError
     Ok(())
 }
 
-fn walk_normal(io: &mut dyn BitIo, site: Site, comp: u16) -> Result<(), WalkError> {
+fn walk_normal<I: BitIo + ?Sized>(io: &mut I, site: Site, comp: u16) -> Result<(), WalkError> {
     io.bits(at(site, comp, role::NORMAL_SIGN), 1)?;
     io.bits(at(site, comp, role::NORMAL_FRAC), 11)?;
     Ok(())
 }
 
-fn walk_bytes(io: &mut dyn BitIo, site: Site, n: u64) -> Result<(), WalkError> {
+fn walk_bytes<I: BitIo + ?Sized>(io: &mut I, site: Site, n: u64) -> Result<(), WalkError> {
     (0..n).try_for_each(|_| io.bits(at(site, 0, role::BYTE), 8).map(drop))
 }
 
-pub fn walk_value(
-    io: &mut dyn BitIo,
+pub fn walk_value<I: BitIo + ?Sized>(
+    io: &mut I,
     decoder: &Decoder,
     site: Site,
     comp: u16,
