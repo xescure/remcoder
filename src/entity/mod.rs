@@ -91,6 +91,7 @@ pub enum Refusal {
     NoSchema,
     Walk(WalkError),
     Mismatch(Option<WalkError>),
+    ColumnChangesKind,
     Poisoned,
 }
 
@@ -101,6 +102,7 @@ impl std::fmt::Display for Refusal {
             Self::Walk(e) => write!(f, "parse: {e}"),
             Self::Mismatch(Some(e)) => write!(f, "rebuild failed: {e}"),
             Self::Mismatch(None) => write!(f, "rebuild differs"),
+            Self::ColumnChangesKind => write!(f, "a series column would change its kind"),
             Self::Poisoned => write!(f, "poisoned by an earlier parse error"),
         }
     }
@@ -490,7 +492,14 @@ impl Entities {
             self.split_side_mirror_of_join_state
                 .rebuild(&schema, fields, &mut reader, pending);
         let complete = reader.finish().map_err(WalkError::Read);
+        let one_kind_per_column = self
+            .split_side_stash
+            .keeps_one_kind_per_column(rows.iter().map(|&(key, kind, _, _)| (key, kind)));
         let decided = match (rebuilt, complete) {
+            (Ok(_), Ok(())) if !one_kind_per_column => {
+                self.split_side_mirror_of_join_state.clone_from(&self.state);
+                Err(Refusal::ColumnChangesKind)
+            }
             (Ok(joined), Ok(()))
                 if joined.entity_data == data
                     && joined.serialized_entities.as_deref() == serialized_entities =>

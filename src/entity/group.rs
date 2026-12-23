@@ -157,9 +157,19 @@ pub struct Stash {
     columns: Vec<StashColumn>,
     column_by_key: FxHashMap<ColumnKey, u32>,
     series: SeriesTable<StashSeries>,
+    kind_offered_first_by_key: FxHashMap<ColumnKey, Kind>,
 }
 
 impl Stash {
+    pub fn keeps_one_kind_per_column(
+        &mut self,
+        rows: impl IntoIterator<Item = (ColumnKey, Kind)>,
+    ) -> bool {
+        let first = &mut self.kind_offered_first_by_key;
+        rows.into_iter()
+            .all(|(key, kind)| *first.entry(key).or_insert(kind) == kind)
+    }
+
     pub fn push(&mut self, key: ColumnKey, kind: Kind, series: SeriesKey, value: u64) {
         let columns = &mut self.columns;
         let column_by_key = &mut self.column_by_key;
@@ -423,6 +433,31 @@ mod tests {
     use super::*;
     use crate::columns::Columns;
     use crate::entity::bits::{Num, Site};
+
+    #[test]
+    fn a_column_given_rows_of_a_second_kind_gives_them_back_wrongly_so_the_stash_refuses_them() {
+        let key = ColumnKey::new(Layer::Entity, 7);
+        let rows = [(kind(1), 1), (kind(32), 300)];
+        let mut stash = Stash::default();
+        rows.iter()
+            .for_each(|&(kind, value)| stash.push(key, kind, (1, 0), value));
+        let mut cols = Columns::default();
+        stash.finish(&mut cols).expect("finish");
+        let mut reader = ColumnReader::new(&cols);
+        let mut grouped = Grouped::default();
+        let given_back: Vec<u64> = rows
+            .iter()
+            .map(|&(kind, _)| grouped.take(&mut reader, key, kind, (1, 0)).expect("row"))
+            .collect();
+        assert_ne!(given_back, [1, 300]);
+
+        let mut checked = Stash::default();
+        assert!(checked.keeps_one_kind_per_column([(key, kind(1))]));
+        assert!(checked.keeps_one_kind_per_column([(key, kind(1)), (key, kind(1))]));
+        assert!(!checked.keeps_one_kind_per_column([(key, kind(32))]));
+        let other = ColumnKey::new(Layer::Entity, 8);
+        assert!(!checked.keeps_one_kind_per_column([(other, kind(8)), (other, kind(16))]));
+    }
 
     #[test]
     fn rows_come_back_per_series_in_arrival_order() {
