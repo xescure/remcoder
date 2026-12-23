@@ -53,6 +53,8 @@ pub struct Fields<'a> {
     p: usize,
 }
 
+const WIRE_TYPE_WITHOUT_PAYLOAD: u64 = 7;
+
 pub fn fields(b: &[u8]) -> Fields<'_> {
     Fields { b, p: 0 }
 }
@@ -60,32 +62,35 @@ pub fn fields(b: &[u8]) -> Fields<'_> {
 impl<'a> Iterator for Fields<'a> {
     type Item = (u32, Val<'a>);
     fn next(&mut self) -> Option<Self::Item> {
-        if self.p >= self.b.len() {
-            return None;
+        loop {
+            if self.p >= self.b.len() {
+                return None;
+            }
+            let tag = varint(self.b, &mut self.p)?;
+            let field = (tag >> 3) as u32;
+            let val = match tag & 7 {
+                0 => Val::Varint(varint(self.b, &mut self.p)?),
+                1 => {
+                    let v = self.b.get(self.p..self.p + 8)?;
+                    self.p += 8;
+                    Val::Fixed64(u64::from_le_bytes(v.try_into().ok()?))
+                }
+                2 => {
+                    let l = varint(self.b, &mut self.p)? as usize;
+                    let v = self.b.get(self.p..self.p.checked_add(l)?)?;
+                    self.p += l;
+                    Val::Bytes(v)
+                }
+                5 => {
+                    let v = self.b.get(self.p..self.p + 4)?;
+                    self.p += 4;
+                    Val::Fixed32(u32::from_le_bytes(v.try_into().ok()?))
+                }
+                WIRE_TYPE_WITHOUT_PAYLOAD => continue,
+                _ => return None,
+            };
+            return Some((field, val));
         }
-        let tag = varint(self.b, &mut self.p)?;
-        let field = (tag >> 3) as u32;
-        let val = match tag & 7 {
-            0 => Val::Varint(varint(self.b, &mut self.p)?),
-            1 => {
-                let v = self.b.get(self.p..self.p + 8)?;
-                self.p += 8;
-                Val::Fixed64(u64::from_le_bytes(v.try_into().ok()?))
-            }
-            2 => {
-                let l = varint(self.b, &mut self.p)? as usize;
-                let v = self.b.get(self.p..self.p.checked_add(l)?)?;
-                self.p += l;
-                Val::Bytes(v)
-            }
-            5 => {
-                let v = self.b.get(self.p..self.p + 4)?;
-                self.p += 4;
-                Val::Fixed32(u32::from_le_bytes(v.try_into().ok()?))
-            }
-            _ => return None,
-        };
-        Some((field, val))
     }
 }
 
@@ -102,5 +107,37 @@ pub fn push_packed_or_unpacked_i32(out: &mut Vec<i32>, v: Val<'_>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varints(b: &[u8]) -> Vec<(u32, u64)> {
+        fields(b)
+            .filter_map(|(f, v)| match v {
+                Val::Varint(x) => Some((f, x)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_field_without_payload_is_skipped_like_the_message_layer_skips_it_not_taken_as_the_end() {
+        let tag_of_field_1_without_payload = 0x0f;
+        let field_2_is_1_and_field_3_is_1 = [0x10, 0x01, 0x18, 0x01];
+        let mut b = vec![tag_of_field_1_without_payload];
+        b.extend(field_2_is_1_and_field_3_is_1);
+        assert_eq!(varints(&b), [(2, 1), (3, 1)]);
+        let many: Vec<u8> = std::iter::repeat_n(tag_of_field_1_without_payload, 1 << 20)
+            .chain([0x10, 0x07])
+            .collect();
+        assert_eq!(varints(&many), [(2, 7)]);
+    }
+
+    #[test]
+    fn group_wire_types_still_end_the_fields() {
+        assert_eq!(varints(&[0x10, 0x01, 0x0b, 0x18, 0x01]), [(2, 1)]);
     }
 }
