@@ -141,6 +141,7 @@ pub struct MessageCodec<E: EntityCodec> {
     report: Report,
     first_observe_error: Option<ObserveError>,
     frame_tick: u32,
+    entity_form_being_joined: Option<u64>,
     user_commands: usercmd::State,
     string_tables: stringtable::TablesInCreationOrder,
 }
@@ -157,6 +158,7 @@ impl<E: EntityCodec> MessageCodec<E> {
             report: Report::default(),
             first_observe_error: None,
             frame_tick: 0,
+            entity_form_being_joined: None,
             user_commands: usercmd::State::default(),
             string_tables: stringtable::TablesInCreationOrder::default(),
         }
@@ -443,7 +445,9 @@ impl<E: EntityCodec> MessageCodec<E> {
                         Rebuilt::Len(sound::join_packed_params(cols, top, at)?)
                     }
                     (false, Some(Special::EntityData), _)
-                        if top == Top::Message(PACKET_ENTITIES) && path == Path::ROOT =>
+                        if top == Top::Message(PACKET_ENTITIES)
+                            && path == Path::ROOT
+                            && self.entity_form_being_joined == Some(ENTITY_HANDED) =>
                     {
                         Rebuilt::EntityDataPending
                     }
@@ -491,8 +495,10 @@ impl<E: EntityCodec> MessageCodec<E> {
         mut fields: Vec<(u32, Rebuilt<'a>)>,
         cols: &mut ColumnReader<'a>,
     ) -> Result<Vec<u8>, JoinError> {
-        let top = Top::Message(PACKET_ENTITIES);
-        let form = cols.int(entity_form_key())?;
+        let form = self
+            .entity_form_being_joined
+            .take()
+            .ok_or_else(|| JoinError::invalid(Layer::Message, "entity flag"))?;
         let mut from_entity = match form {
             ENTITY_HANDED => {
                 let joined = self.entity.join(&entity_fields_of_joined(&fields), cols)?;
@@ -503,15 +509,9 @@ impl<E: EntityCodec> MessageCodec<E> {
         };
         for (n, v) in fields.iter_mut() {
             if let Rebuilt::EntityDataPending = v {
-                let taken = match (form, *n) {
-                    (ENTITY_HANDED, ENTITY_DATA_FIELD) => from_entity.0.take(),
-                    (ENTITY_HANDED, _) => from_entity.1.take(),
-                    _ => {
-                        let at = Path::ROOT.field(*n);
-                        let len = usize::try_from(cols.int(keys::key(Kind::Len, top, at))?)
-                            .map_err(|_| JoinError::invalid(Layer::Message, "entity length"))?;
-                        Some(cols.bytes(keys::key(Kind::Bytes, top, at), len)?.to_vec())
-                    }
+                let taken = match *n {
+                    ENTITY_DATA_FIELD => from_entity.0.take(),
+                    _ => from_entity.1.take(),
                 };
                 *v = Rebuilt::Len(taken.ok_or(JoinError::invalid(
                     Layer::Message,
@@ -541,6 +541,10 @@ impl<E: EntityCodec> MessageCodec<E> {
         let payload = match cols.int(keys::key(Kind::Form, top, Path::ROOT))? {
             SPLIT_FORM => {
                 let message_schema = lookup(schema::MESSAGE_SCHEMAS, kind);
+                self.entity_form_being_joined = match kind {
+                    PACKET_ENTITIES => Some(cols.int(entity_form_key())?),
+                    _ => None,
+                };
                 let fields = self.join_fields(cols, top, Path::ROOT, message_schema, 0)?;
                 match kind {
                     PACKET_ENTITIES => self.join_entities(fields, cols)?,
