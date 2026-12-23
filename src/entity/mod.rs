@@ -310,6 +310,7 @@ pub struct Entities {
     poisoned_until_full_update: bool,
     split_side_stash: Stash,
     join_side_grouped: Grouped,
+    reused_split_rows: Vec<PendingSeriesRow>,
 }
 
 fn schema<'a>(
@@ -346,10 +347,10 @@ impl Entities {
     fn accept(
         &mut self,
         scratch: Columns,
-        rows: Vec<PendingSeriesRow>,
+        rows: &[PendingSeriesRow],
         out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
-        for (key, kind, series, value) in rows {
+        for &(key, kind, series, value) in rows {
             self.split_side_stash.push(key, kind, series, value);
         }
         out.append_columns(scratch)
@@ -414,7 +415,8 @@ impl Entities {
             return Err(Refusal::NoSchema);
         };
         let mut scratch = Columns::default();
-        let mut rows = Vec::new();
+        let mut rows = std::mem::take(&mut self.reused_split_rows);
+        rows.clear();
         let sink = Predict {
             model: &mut self.state.model,
             inner: ColumnSink {
@@ -458,19 +460,21 @@ impl Entities {
             self.split_side_mirror_of_join_state
                 .rebuild(&schema, fields, &mut reader, pending);
         let complete = reader.finish().map_err(WalkError::Read);
-        match (rebuilt, complete) {
+        let decided = match (rebuilt, complete) {
             (Ok(joined), Ok(()))
                 if joined.entity_data == data
                     && joined.serialized_entities.as_deref() == serialized_entities =>
             {
-                self.accept(scratch, rows, out)
+                self.accept(scratch, &rows, out)
                     .map_err(|e| Refusal::Walk(WalkError::Write(e.to_string())))
             }
             (rebuilt, complete) => {
                 self.split_side_mirror_of_join_state.clone_from(&self.state);
                 Err(Refusal::Mismatch(rebuilt.err().or(complete.err())))
             }
-        }
+        };
+        self.reused_split_rows = rows;
+        decided
     }
 }
 
