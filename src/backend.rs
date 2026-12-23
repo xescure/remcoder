@@ -149,13 +149,13 @@ pub struct ColumnSize {
 
 #[derive(Debug, Error)]
 pub enum BackendError {
-    #[error("compressing column {key:?}: {source}")]
+    #[error("compressing {key}: {source}")]
     Compress { key: ColumnKey, source: io::Error },
     #[error("compressing the column table: {0}")]
     CompressTable(#[source] io::Error),
     #[error("the column table is damaged: {0}")]
     Table(&'static str),
-    #[error("column {key:?} is damaged: {problem}")]
+    #[error("{key} is damaged: {problem}")]
     Column {
         key: ColumnKey,
         problem: &'static str,

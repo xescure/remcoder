@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use rustc_hash::FxHashMap;
 use thiserror::Error;
@@ -54,6 +55,12 @@ pub struct ColumnKey {
     pub id: u64,
 }
 
+impl fmt::Display for ColumnKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} column {}", self.layer.name(), self.id)
+    }
+}
+
 impl ColumnKey {
     pub const fn new(layer: Layer, id: u64) -> Self {
         Self { layer, id }
@@ -99,7 +106,7 @@ pub struct Columns(pub BTreeMap<ColumnKey, Column>);
 pub enum SplitError {
     #[error("the {} layer cannot split this input: {reason}", layer.name())]
     Unsupported { layer: Layer, reason: String },
-    #[error("column {key:?} already holds {held:?}, cannot append {appended:?}")]
+    #[error("{key} already holds {held:?}, cannot append {appended:?}")]
     KindMismatch {
         key: ColumnKey,
         held: Kind,
@@ -118,15 +125,15 @@ impl SplitError {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum JoinError {
-    #[error("column {0:?} ends before everything was read from it")]
+    #[error("{0} ends before everything was read from it")]
     Exhausted(ColumnKey),
-    #[error("column {key:?} holds {held:?}, not {wanted:?}")]
+    #[error("{key} holds {held:?}, not {wanted:?}")]
     WrongKind {
         key: ColumnKey,
         held: Kind,
         wanted: Kind,
     },
-    #[error("column {0:?} has data left that nothing read")]
+    #[error("{0} has data left that nothing read")]
     Unread(ColumnKey),
     #[error("the {} layer cannot rebuild from its columns: {reason}", layer.name())]
     Invalid { layer: Layer, reason: String },

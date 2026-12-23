@@ -3,12 +3,16 @@ use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::error::ErrorKind;
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use indicatif::{ProgressBar, ProgressStyle};
+use clap::{Args, ColorChoice, CommandFactory, Parser, Subcommand, ValueEnum};
+use look::{
+    HEADING, LITERAL, QUIET, STRONG, Symbols, error_label, paint, symbols_for_this_terminal,
+    warning_label,
+};
+use progress::{Board, InFlight};
 use remcoder::archive::{
     self, Info, LevelError, MAGIC, PackOptions, Packed, Profile, Report, UnpackError, WRITTEN_BY,
     column_name, hex,
@@ -20,6 +24,11 @@ use remcoder::format::{CONTAINER_VERSION, KnownCodec};
 use remcoder::steam;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use text::{Finish, Look, Paths, Tally, Words, tip_line};
+
+mod look;
+mod progress;
+mod text;
 
 const EXTENSION: &str = "remc";
 const REPLAY_EXTENSION: &str = "dem";
@@ -33,104 +42,203 @@ const EXPERIMENTAL: &str = "\
 The archive format is experimental: an archive can only be read by the build
 that wrote it. Keep the original until the format is declared stable.";
 
+const STYLES: clap::builder::Styles = clap::builder::Styles::styled()
+    .header(HEADING)
+    .usage(HEADING)
+    .literal(LITERAL)
+    .placeholder(look::ACCENT)
+    .error(look::BAD)
+    .valid(look::GOOD)
+    .invalid(look::WARN);
+
+fn heading(name: &str) -> String {
+    paint(HEADING, name)
+}
+
+fn example_lines(examples: &[(&str, &str)]) -> String {
+    let width = examples
+        .iter()
+        .map(|(command, _)| command.chars().count())
+        .max()
+        .unwrap_or(0);
+    examples
+        .iter()
+        .map(|(command, what)| {
+            let command = paint(LITERAL, look::padded(command, width));
+            if what.is_empty() {
+                format!("  {command}\n")
+            } else {
+                format!("  {command}  {what}\n")
+            }
+        })
+        .collect()
+}
+
+fn symbol_table(symbols: &Symbols) -> String {
+    use look::{BAD, GOOD, REMOVED, WARN};
+    let cell = |symbol: &str, style, what: &str| format!("{} {what}", paint(style, symbol));
+    let first = |symbol: &str, style, what: &str| {
+        format!("{} {}", paint(style, symbol), look::padded(what, 26))
+    };
+    format!(
+        "  {}{}\n  {}{}\n  {}{}\n",
+        first(symbols.done, GOOD, "done"),
+        cell(symbols.skipped, QUIET, "already there, skipped"),
+        first(symbols.failed, BAD, "failed"),
+        cell(symbols.warning, WARN, "warning"),
+        first(symbols.removed, REMOVED, "removed"),
+        cell(symbols.working, look::ACCENT, "working"),
+    )
+}
+
 fn examples() -> String {
+    let symbols = symbols_for_this_terminal();
+    let examples = example_lines(&[
+        (
+            "remcoder match.dem",
+            &format!("pack match.dem into match.dem.{EXTENSION}"),
+        ),
+        (
+            &format!("remcoder match.dem.{EXTENSION}"),
+            "restore match.dem from it",
+        ),
+        (
+            "remcoder replays",
+            "pack each *.dem in the folder replays that has no archive yet",
+        ),
+        (
+            "remcoder",
+            "find the game's replays folder, ask, then pack it",
+        ),
+        (
+            "remcoder pack match.dem --profile light",
+            "faster, a larger archive",
+        ),
+        (
+            "remcoder pack --game-folder",
+            "pack the game's replays folder",
+        ),
+        (
+            "remcoder verify archives",
+            "restore each archive in memory and check it",
+        ),
+        (
+            &format!("remcoder unpack match.dem.{EXTENSION} -o a.dem"),
+            "restore the replay to a.dem",
+        ),
+        (
+            &format!("remcoder pack - -o - < a.dem > a.{EXTENSION}"),
+            "standard input to standard output",
+        ),
+        (
+            &format!("remcoder info match.dem.{EXTENSION}"),
+            "what an archive holds",
+        ),
+        ("remcoder completions fish", "shell completions"),
+        ("remcoder man", "the manual page"),
+    ]);
     format!(
         "\
-Examples:
-  remcoder match.dem                         pack match.dem into match.dem.{EXTENSION}
-  remcoder match.dem.{EXTENSION}                    restore match.dem from it
-  remcoder replays                           pack each *.dem in replays that has no archive yet
-  remcoder                                   find the game's replays folder, ask, then pack it
-  remcoder pack match.dem                    write match.dem.{EXTENSION}, print the size breakdown
-  remcoder pack match.dem --profile light    faster, a larger archive
-  remcoder pack replays --out-dir archives   pack each *.dem in the folder replays
-  remcoder pack --game-folder                pack the replays in the game's replays folder
-  remcoder verify archives                   restore each archive in memory and check, write nothing
-  remcoder unpack match.dem.{EXTENSION} -o a.dem    restore the replay to a.dem
-  remcoder pack - -o - < a.dem > a.{EXTENSION}      pack from standard input to standard output
-  remcoder info match.dem.{EXTENSION}               what the archive holds, without restoring it
-  remcoder completions fish                  shell completions on standard output
-  remcoder man                               the manual page on standard output
+{}
+{examples}
+{}
+  An archive is restored and any other file packed with the balanced profile
+  and checked, next to the input. A folder packs each *.{REPLAY_EXTENSION} in it that has no
+  archive yet. With nothing named, on a terminal, the Deadlock replays folder
+  is found through Steam and packed after asking.
 
-Files with no command:
-  Each file is looked at. An archive is restored, any other file is packed
-  with the balanced profile and checked. The output goes next to the input.
-  A folder packs each *.{REPLAY_EXTENSION} in it that has no archive yet; nothing is restored.
-  With no file at all, on a terminal, the Deadlock replays folder is found
-  through Steam and, after asking, packed the same way.
-  Nothing else can be set this way: use the commands for that.
+{}
+  A folder stands for the files directly in it: *.{REPLAY_EXTENSION} for pack, *.{EXTENSION} for
+  the others; subfolders and *.{REPLAY_EXTENSION}.partial are left alone. Every file is tried,
+  even after one fails, and a summary ends the run. A file from a folder whose
+  output exists is skipped, so a second run only does the new ones.
 
-The game's replays folder:
-  --game-folder on pack, unpack, verify and info stands for the Deadlock
-  replays folder. It is found through the Steam libraries listed in
-  steamapps/libraryfolders.vdf, in the library that has Deadlock installed.
+{}
+  An output that exists is refused with exit code 4. An original goes only
+  with --remove-original or --remove-archive, once its replacement is proven.
 
-Several files and folders:
-  pack, unpack, verify and info take one or more files or folders and work
-  through them one after another. Every file is attempted, even after one
-  fails. Each gets its own report; with more than one file a summary line ends
-  the run.
-  A folder stands for the files directly in it, sorted by name: *.{REPLAY_EXTENSION} for pack,
-  *.{EXTENSION} for unpack, verify and info. Subfolders and other files, such as
-  *.{REPLAY_EXTENSION}.partial, are left alone. A file from a folder whose output exists
-  already is skipped, so a second run only does the new files. A file named
-  on the command line whose output exists is refused with exit code 4.
+{}
+  - as FILE reads standard input and -o - writes standard output; the report
+  then goes to standard error. The input is read whole into memory.
 
-Standard input and output:
-  For pack and unpack, - as FILE reads standard input and -o - writes standard
-  output; - without -o also writes standard output. verify and info read an
-  archive from -. The input is read whole into memory, not streamed. When the
-  data goes to standard output, the report goes to standard error.
-
-Exit codes:
+{}
+{}
+{}
   0  done
-  1  failed: a file could not be read, written or removed, or another error
+  1  failed: a file could not be read, written or removed
   2  the command line was not understood
   3  the archive is damaged, is not an archive, or does not restore
-  4  the output file exists; nothing is ever overwritten
-  With several files, the code is the worst outcome: 3 before 1 before 4.
+  4  the output exists
+  With several files, the worst: 3 before 1 before 4.
 
-{EXPERIMENTAL}"
+{EXPERIMENTAL}",
+        heading("Examples:"),
+        heading("Files with no command:"),
+        heading("Folders and several files:"),
+        heading("Nothing is overwritten:"),
+        heading("Standard input and output:"),
+        heading("Symbols:"),
+        symbol_table(&symbols),
+        heading("Exit codes:"),
     )
 }
 
 fn pack_examples() -> String {
     format!(
         "\
-Examples:
-  remcoder pack match.dem                   write match.dem.{EXTENSION}
-  remcoder pack match.dem --profile max     the smallest archive, the slowest
-  remcoder pack *.dem --out-dir archives    write archives/<name>.dem.{EXTENSION} for each
-  remcoder pack replays                     pack each *.dem in the folder replays
-  remcoder pack match.dem --json --threads 2
-  remcoder pack - -o - < match.dem > match.dem.{EXTENSION}
-  remcoder pack replays --remove-original   keep only the archives, each proven first
-
+{}
+{}
 {EXPERIMENTAL}
 The original is only removed with --remove-original, once the archive on disk
-is proven to restore it."
+is proven to restore it.",
+        heading("Examples:"),
+        example_lines(&[
+            ("remcoder pack match.dem", ""),
+            ("remcoder pack match.dem --profile max", ""),
+            ("remcoder pack *.dem --out-dir archives", ""),
+            ("remcoder pack replays --details", ""),
+            ("remcoder pack match.dem --json --threads 2", ""),
+            (
+                &format!("remcoder pack - -o - < match.dem > match.dem.{EXTENSION}"),
+                "",
+            ),
+            ("remcoder pack replays --remove-original", ""),
+        ])
     )
 }
 
 fn unpack_examples() -> String {
     format!(
-        "\
-Examples:
-  remcoder unpack match.dem.{EXTENSION} -o restored.dem
-  remcoder unpack archives --out-dir restored
-  remcoder unpack archives --remove-archive
-  remcoder unpack match.dem.{EXTENSION} --json
-  remcoder unpack - -o - < match.dem.{EXTENSION} > match.dem"
+        "{}\n{}",
+        heading("Examples:"),
+        example_lines(&[
+            (
+                &format!("remcoder unpack match.dem.{EXTENSION} -o restored.dem"),
+                ""
+            ),
+            ("remcoder unpack archives --out-dir restored", ""),
+            ("remcoder unpack archives --remove-archive", ""),
+            (&format!("remcoder unpack match.dem.{EXTENSION} --json"), ""),
+            (
+                &format!("remcoder unpack - -o - < match.dem.{EXTENSION} > match.dem"),
+                "",
+            ),
+        ])
     )
 }
 
 fn verify_examples() -> String {
     format!(
-        "\
-Examples:
-  remcoder verify match.dem.{EXTENSION}
-  remcoder verify archives
-  remcoder verify archives/*.{EXTENSION} --json"
+        "{}\n{}",
+        heading("Examples:"),
+        example_lines(&[
+            (&format!("remcoder verify match.dem.{EXTENSION}"), ""),
+            ("remcoder verify archives --details", ""),
+            (
+                &format!("remcoder verify archives/*.{EXTENSION} --json"),
+                ""
+            ),
+        ])
     )
 }
 
@@ -139,7 +247,8 @@ Examples:
     version,
     about,
     after_help = examples(),
-    args_conflicts_with_subcommands = true
+    args_conflicts_with_subcommands = true,
+    styles = STYLES
 )]
 struct Cli {
     #[arg(
@@ -150,6 +259,23 @@ struct Cli {
                 folder through Steam, ask, then pack it like a folder"
     )]
     files: Vec<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "WHEN",
+        default_value_t = ColorChoice::Auto,
+        help = "Colour the text: auto (only on a terminal), always or never. NO_COLOR and \
+                CLICOLOR_FORCE are honoured with auto"
+    )]
+    color: ColorChoice,
+    #[arg(
+        long,
+        global = true,
+        help = "Show everything: paths, SHA-256, the size of each part of the archive and the \
+                codecs. Without it the text is one or two lines per file"
+    )]
+    details: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -158,12 +284,12 @@ struct Cli {
 enum Command {
     #[command(
         about = "Pack files, restore each archive in memory and compare; write an archive only if \
-                 it gives its input back. Prints the size breakdown",
+                 it gives its input back",
         long_about = "Pack files, restore each archive in memory and compare; write an archive \
-                      only if it gives its input back. Prints the size breakdown.\n\n\
+                      only if it gives its input back.\n\n\
                       Any file can be packed. What is not understood as a replay is stored as \
-                      it is and the breakdown says how much that was. The input is only read \
-                      and never changed; it is removed only with --remove-original, once the \
+                      it is, and --details says how much that was. The input is only read and \
+                      never changed; it is removed only with --remove-original, once the \
                       archive on disk is proven to restore it. The archive format is \
                       experimental.",
         after_help = pack_examples()
@@ -206,7 +332,9 @@ enum Command {
         )]
         threads: Option<usize>,
     },
-    #[command(about = "Show what archives hold without restoring them")]
+    #[command(
+        about = "Show what archives hold without restoring them; --details adds every column"
+    )]
     Info {
         #[arg(
             required_unless_present = "game_folder",
@@ -491,9 +619,29 @@ impl Outcome {
 struct Done {
     read: u64,
     written: u64,
-    text: String,
+    shown: Shown,
     json: Value,
     input_left: InputLeft,
+}
+
+enum Shown {
+    Packed {
+        report: Box<Report>,
+        output: String,
+    },
+    Restored {
+        archive: u64,
+        file: u64,
+        sha256: String,
+        took: Duration,
+        output: String,
+    },
+    Verified {
+        file: u64,
+        sha256: String,
+        took: Duration,
+    },
+    Described(Box<Info>),
 }
 
 enum Input {
@@ -517,31 +665,152 @@ enum Stream {
     Err,
 }
 
-#[derive(Default)]
-struct Tally {
-    done: u64,
-    skipped: u64,
-    failed: u64,
-    read: u64,
-    written: u64,
-    removed: u64,
+#[derive(Clone, Copy)]
+struct Output {
+    symbols: Symbols,
+    details: bool,
 }
 
 struct Batch {
+    output: Output,
+    words: Words,
     json: bool,
     report_to: Stream,
     removing: bool,
 }
 
+struct Reported {
+    to_report: String,
+    to_standard_error: String,
+    outcome: Outcome,
+}
+
+const PACKING: Words = Words {
+    one: "replay",
+    noun: "replays",
+    done: "packed",
+    skipped: "already packed",
+    finish: Finish::Packed,
+};
+const RESTORING: Words = Words {
+    one: "archive",
+    noun: "archives",
+    done: "restored",
+    skipped: "already restored",
+    finish: Finish::Restored,
+};
+const VERIFYING: Words = Words {
+    one: "archive",
+    noun: "archives",
+    done: "restore exactly",
+    skipped: "skipped",
+    finish: Finish::Checked,
+};
+const DESCRIBING: Words = Words {
+    one: "archive",
+    noun: "archives",
+    done: "read",
+    skipped: "skipped",
+    finish: Finish::Read,
+};
+const BARE_FILES: Words = Words {
+    one: "file",
+    noun: "files",
+    done: "done",
+    skipped: "already packed",
+    finish: Finish::Packed,
+};
+
 fn main() -> ExitCode {
-    let cli = Cli::parse_from(wild::args_os());
+    let arguments: Vec<OsString> = wild::args_os().collect();
+    use_colour(colour_asked_for(&arguments));
+    let cli = Cli::parse_from(arguments);
+    use_colour(cli.color);
     match run(cli) {
         Ok(outcome) => ExitCode::from(outcome.code()),
         Err(error) => {
-            eprintln!("error: {error:#}");
+            anstream::eprint!("{}", error_text(&error));
             ExitCode::from(Outcome::of(&error).code())
         }
     }
+}
+
+fn error_text(error: &anyhow::Error) -> String {
+    let mut text = format!("{} {}\n", error_label(), causes(error));
+    if let Some(tip) = tip_for(error) {
+        text.push_str(&tip_line(tip));
+    }
+    text
+}
+
+fn causes(error: &anyhow::Error) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for cause in error.chain().map(|cause| cause.to_string()) {
+        let said_already = kept
+            .last()
+            .is_some_and(|last| last.ends_with(&format!(": {cause}")));
+        if !said_already {
+            kept.push(cause);
+        }
+    }
+    kept.join(": ")
+}
+
+fn in_short(error: &anyhow::Error) -> Option<String> {
+    let unpack = error.downcast_ref::<UnpackError>()?;
+    Some(match unpack {
+        UnpackError::NotAnArchive
+        | UnpackError::Unknown(_)
+        | UnpackError::Newer { .. }
+        | UnpackError::NoCodec(_)
+        | UnpackError::OutOfMemory(_) => unpack.to_string(),
+        UnpackError::CutOff => String::from("the archive is cut off and cannot be restored"),
+        _ => String::from("the archive is damaged and cannot be restored"),
+    })
+}
+
+fn tip_for(error: &anyhow::Error) -> Option<&'static str> {
+    if error.downcast_ref::<OutputExists>().is_some() {
+        return Some(
+            "nothing is ever overwritten: move it away, or write elsewhere with -o or --out-dir",
+        );
+    }
+    match error.downcast_ref::<UnpackError>()? {
+        UnpackError::NotAnArchive => Some("to make an archive of a replay, use remcoder pack"),
+        UnpackError::Newer { .. } | UnpackError::NoCodec(_) | UnpackError::OutOfMemory(_) => None,
+        _ => Some("keep the original replay: this archive cannot give it back"),
+    }
+}
+
+fn use_colour(choice: ColorChoice) {
+    let choice = match choice {
+        ColorChoice::Auto => anstream::ColorChoice::Auto,
+        ColorChoice::Always => anstream::ColorChoice::Always,
+        ColorChoice::Never => anstream::ColorChoice::Never,
+    };
+    choice.write_global();
+}
+
+fn colour_asked_for(arguments: &[OsString]) -> ColorChoice {
+    let mut asked = ColorChoice::Auto;
+    let mut words = arguments
+        .iter()
+        .skip(1)
+        .map(|word| word.to_str().unwrap_or_default());
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        let value = match word.strip_prefix("--color") {
+            Some("") => words.next(),
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        if let Some(choice) = value.and_then(|value| ValueEnum::from_str(value, false).ok()) {
+            asked = choice;
+        }
+    }
+    asked
 }
 
 fn usage_error(message: &str) -> ! {
@@ -561,18 +830,26 @@ fn set_threads(threads: Option<usize>) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<Outcome> {
+    let output = Output {
+        symbols: symbols_for_this_terminal(),
+        details: cli.details,
+    };
     let Some(command) = cli.command else {
         let outcome = if cli.files.is_empty() {
-            ask_then_pack_the_replays()
+            ask_then_pack_the_replays(output)
         } else {
-            bare(cli.files)
+            bare(cli.files, output)
         };
+        let outcome = outcome.or_else(|error| {
+            anstream::eprint!("{}", error_text(&error));
+            Ok(Outcome::of(&error))
+        });
         wait_for_enter_if_the_console_window_is_our_own();
         return outcome;
     };
     match command {
-        Command::Pack(arguments) => pack(arguments),
-        Command::Unpack(arguments) => unpack(arguments),
+        Command::Pack(arguments) => pack(arguments, output),
+        Command::Unpack(arguments) => unpack(arguments, output),
         Command::Verify {
             archives,
             game_folder,
@@ -582,7 +859,8 @@ fn run(cli: Cli) -> Result<Outcome> {
             refuse_standard_input_misused(&archives);
             set_threads(threads)?;
             let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
-            Batch::to_standard_output(json).each(&items, |item| verify_one(&item.input))
+            Batch::to_standard_output(output, VERIFYING, json)
+                .each(&items, |item, flight| verify_one(&item.input, flight))
         }
         Command::Info {
             archives,
@@ -591,7 +869,8 @@ fn run(cli: Cli) -> Result<Outcome> {
         } => {
             refuse_standard_input_misused(&archives);
             let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
-            Batch::to_standard_output(json).each(&items, |item| info_one(&item.input))
+            Batch::to_standard_output(output, DESCRIBING, json)
+                .each(&items, |item, flight| info_one(&item.input, flight))
         }
         Command::Completions { shell } => {
             let mut completions = Vec::new();
@@ -621,7 +900,7 @@ fn run(cli: Cli) -> Result<Outcome> {
     }
 }
 
-fn pack(arguments: PackArgs) -> Result<Outcome> {
+fn pack(arguments: PackArgs, output_look: Output) -> Result<Outcome> {
     let PackArgs {
         files,
         game_folder,
@@ -651,10 +930,11 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
     );
     set_threads(threads)?;
     if remove_original {
-        eprintln!(
-            "warning: the archive format is experimental: archives are only promised to be \
+        anstream::eprintln!(
+            "{} the archive format is experimental: archives are only promised to be \
              readable by remcoder {WRITTEN_BY}, the version that wrote them. Keep this version \
-             of the tool."
+             of the tool.",
+            warning_label()
         );
     }
     let options = PackOptions {
@@ -668,17 +948,19 @@ fn pack(arguments: PackArgs) -> Result<Outcome> {
         REPLAY_EXTENSION,
     )?;
     let batch = Batch {
+        output: output_look,
+        words: PACKING,
         json,
         report_to,
         removing: remove_original,
     };
-    batch.each(&items, |item| {
+    batch.each(&items, |item, flight| {
         let target = target(item, output.as_deref(), out_dir.as_deref(), with_extension)?;
-        pack_one(&item.input, &target, &options, remove_original)
+        pack_one(&item.input, &target, &options, remove_original, flight)
     })
 }
 
-fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
+fn unpack(arguments: UnpackArgs, output_look: Output) -> Result<Outcome> {
     let UnpackArgs {
         archives,
         game_folder,
@@ -706,18 +988,20 @@ fn unpack(arguments: UnpackArgs) -> Result<Outcome> {
     set_threads(threads)?;
     let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
     let batch = Batch {
+        output: output_look,
+        words: RESTORING,
         json,
         report_to,
         removing: remove_archive,
     };
-    batch.each(&items, |item| {
+    batch.each(&items, |item, flight| {
         let target = target(
             item,
             output.as_deref(),
             out_dir.as_deref(),
             without_extension,
         )?;
-        unpack_one(&item.input, &target, remove_archive)
+        unpack_one(&item.input, &target, remove_archive, flight)
     })
 }
 
@@ -871,7 +1155,11 @@ fn files_in_folder(folder: &Path, extension: &str) -> Result<Vec<Item>> {
     paths.retain(|path| path.extension().is_some_and(|e| e == extension) && path.is_file());
     paths.sort();
     if paths.is_empty() {
-        eprintln!("no *.{extension} in {}", folder.display());
+        anstream::eprintln!(
+            "{} no *.{extension} in {}",
+            paint(QUIET, symbols_for_this_terminal().skipped),
+            folder.display()
+        );
     }
     Ok(paths
         .into_iter()
@@ -887,7 +1175,11 @@ fn with_the_replays_folder(files: Vec<PathBuf>, game_folder: bool) -> Result<Vec
         return Ok(files);
     }
     let folder = steam::deadlock_replays(&this_environment(), &steam::OnDisk)?;
-    eprintln!("Deadlock replays: {}", folder.display());
+    anstream::eprintln!(
+        "{} {}",
+        paint(QUIET, "Deadlock replays:"),
+        paint(STRONG, folder.display())
+    );
     Ok(vec![folder])
 }
 
@@ -930,31 +1222,44 @@ fn steam_path_in_registry() -> Option<PathBuf> {
         .then(|| PathBuf::from(OsString::from_wide(&path[..length])))
 }
 
-fn ask_then_pack_the_replays() -> Result<Outcome> {
+fn ask_then_pack_the_replays(output: Output) -> Result<Outcome> {
     if !io::stdin().is_terminal() {
-        eprint!("{}", Cli::command().render_help());
+        anstream::eprint!("{}", Cli::command().render_help().ansi());
         return Ok(Outcome::Usage);
     }
     let folder = with_the_replays_folder(Vec::new(), true)?;
     let items = items(folder, REPLAY_EXTENSION)?;
-    let waiting = items.iter().filter(|item| has_no_archive_yet(item)).count();
-    if waiting == 0 {
-        eprintln!("Every replay there has an archive already.");
+    if items.is_empty() {
         return Ok(Outcome::Done);
     }
-    eprint!(
-        "{waiting} of {} replays have no archive yet. Pack them next to the originals? [y/N] ",
-        items.len()
+    let waiting = items.iter().filter(|item| has_no_archive_yet(item)).count();
+    if waiting == 0 {
+        anstream::eprintln!(
+            "{} {} {}",
+            paint(QUIET, output.symbols.skipped),
+            paint(
+                STRONG,
+                format!("All {} replays are packed already.", items.len())
+            ),
+            paint(look::ACCENT, "Rem goes back to sleep.")
+        );
+        return Ok(Outcome::Done);
+    }
+    anstream::eprint!(
+        "{} of {} replays are not packed yet. Pack them next to the originals? {} ",
+        paint(STRONG, waiting),
+        items.len(),
+        paint(QUIET, "[y/N]")
     );
     let mut answer = String::new();
     io::stdin()
         .read_line(&mut answer)
         .context("reading the answer")?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        eprintln!("Nothing was packed.");
+        anstream::eprintln!("Nothing was packed.");
         return Ok(Outcome::Done);
     }
-    bare_items(&items)
+    bare_items(&items, output)
 }
 
 fn has_no_archive_yet(item: &Item) -> bool {
@@ -966,25 +1271,39 @@ fn has_no_archive_yet(item: &Item) -> bool {
     }
 }
 
-fn bare(files: Vec<PathBuf>) -> Result<Outcome> {
+fn bare(files: Vec<PathBuf>, output: Output) -> Result<Outcome> {
     if files.iter().any(|file| is_standard_stream(file)) {
         usage_error(STANDARD_STREAMS_NEED_A_COMMAND);
     }
-    bare_items(&items(files, REPLAY_EXTENSION)?)
+    refuse_a_command_read_as_a_file(&files);
+    bare_items(&items(files, REPLAY_EXTENSION)?, output)
 }
 
-fn bare_items(items: &[Item]) -> Result<Outcome> {
+fn refuse_a_command_read_as_a_file(files: &[PathBuf]) {
+    let Some(first) = files.first() else {
+        return;
+    };
+    let command = first.to_string_lossy();
+    if !first.exists() && Cli::command().find_subcommand(command.as_ref()).is_some() {
+        usage_error(&format!(
+            "{command} reads as a file name because an option came before it; put options \
+             after the command, as in remcoder {command} FILE --details"
+        ));
+    }
+}
+
+fn bare_items(items: &[Item], output: Output) -> Result<Outcome> {
     let options = PackOptions::default();
-    Batch::to_standard_output(false).each(items, |item| {
+    Batch::to_standard_output(output, BARE_FILES, false).each(items, |item, flight| {
         let Input::File(file) = &item.input else {
             bail!(STANDARD_STREAMS_NEED_A_COMMAND);
         };
         if !item.in_folder && is_archive(file)? {
             let target = Target::File(beside_or_in(file, None, without_extension)?);
-            unpack_one(&item.input, &target, false)
+            unpack_one(&item.input, &target, false, flight)
         } else {
             let target = Target::File(beside_or_in(file, None, with_extension)?);
-            pack_one(&item.input, &target, &options, false)
+            pack_one(&item.input, &target, &options, false, flight)
         }
     })
 }
@@ -1018,17 +1337,34 @@ enum Printed {
 }
 
 fn print(bytes: &[u8]) -> Result<Printed> {
-    print_to(Stream::Out, bytes)
+    print_to(Stream::Out, bytes, Styled::No)
 }
 
-fn print_to(stream: Stream, bytes: &[u8]) -> Result<Printed> {
-    let (written, name) = match stream {
-        Stream::Out => (
+#[derive(Clone, Copy)]
+enum Styled {
+    Yes,
+    No,
+}
+
+fn print_to(stream: Stream, bytes: &[u8], styled: Styled) -> Result<Printed> {
+    if bytes.is_empty() {
+        return Ok(Printed::Yes);
+    }
+    let (written, name) = match (stream, styled) {
+        (Stream::Out, Styled::No) => (
             write_all_and_flush(io::stdout().lock(), bytes),
             "standard output",
         ),
-        Stream::Err => (
+        (Stream::Out, Styled::Yes) => (
+            write_all_and_flush(anstream::stdout().lock(), bytes),
+            "standard output",
+        ),
+        (Stream::Err, Styled::No) => (
             write_all_and_flush(io::stderr().lock(), bytes),
+            "standard error",
+        ),
+        (Stream::Err, Styled::Yes) => (
+            write_all_and_flush(anstream::stderr().lock(), bytes),
             "standard error",
         ),
     };
@@ -1043,21 +1379,28 @@ fn write_all_and_flush(mut sink: impl Write, bytes: &[u8]) -> io::Result<()> {
     sink.write_all(bytes).and_then(|()| sink.flush())
 }
 
-impl InputLeft {
-    fn describe(&self, input: &str) -> String {
-        match self {
-            InputLeft::Untouched => format!("kept {input}\n"),
-            InputLeft::Removed => format!("removed {input}\n"),
-            InputLeft::RemovalFailed(reason) => format!("kept {input}: {reason}\n"),
-        }
-    }
-}
-
 impl Input {
     fn name(&self) -> String {
         match self {
             Input::File(path) => path.display().to_string(),
             Input::StandardInput => "standard input".to_owned(),
+        }
+    }
+
+    fn short_name(&self) -> String {
+        match self {
+            Input::File(path) => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
+            Input::StandardInput => "standard input".to_owned(),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Input::File(path) => fs::metadata(path).map_or(0, |metadata| metadata.len()),
+            Input::StandardInput => 0,
         }
     }
 
@@ -1115,9 +1458,30 @@ impl Target {
     }
 }
 
+fn columns_of(stream: Stream) -> Option<usize> {
+    let (terminal, on_a_terminal) = match stream {
+        Stream::Out => (console::Term::stdout(), io::stdout().is_terminal()),
+        Stream::Err => (console::Term::stderr(), io::stderr().is_terminal()),
+    };
+    on_a_terminal
+        .then(|| terminal.size_checked())
+        .flatten()
+        .map(|(_, columns)| usize::from(columns))
+}
+
+fn progress_is_drawn() -> bool {
+    io::stderr().is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+}
+
+fn standard_error_is_coloured() -> bool {
+    anstream::AutoStream::choice(&io::stderr()) != anstream::ColorChoice::Never
+}
+
 impl Batch {
-    fn to_standard_output(json: bool) -> Batch {
+    fn to_standard_output(output: Output, words: Words, json: bool) -> Batch {
         Batch {
+            output,
+            words,
             json,
             report_to: Stream::Out,
             removing: false,
@@ -1127,146 +1491,224 @@ impl Batch {
     fn each(
         &self,
         items: &[Item],
-        mut work_on_one_file_failing_alone: impl FnMut(&Item) -> Result<Done>,
+        mut work_on_one_file_failing_alone: impl FnMut(&Item, &InFlight) -> Result<Done>,
     ) -> Result<Outcome> {
+        let started = Instant::now();
+        let look = Look::new(
+            self.output.symbols,
+            self.output.details,
+            items
+                .iter()
+                .map(|item| item.input.short_name().chars().count())
+                .max()
+                .unwrap_or(0),
+            columns_of(self.report_to),
+        );
+        let board = Board::new(
+            progress_is_drawn(),
+            columns_of(Stream::Err),
+            items.len(),
+            items.iter().map(|item| item.input.size()).sum(),
+            self.words.noun,
+            self.output.symbols,
+            standard_error_is_coloured(),
+        );
         let several_files = items.len() > 1;
         let mut tally = Tally::default();
         let mut worst = Outcome::Done;
-        for item in items {
-            let result = work_on_one_file_failing_alone(item);
-            let (report, outcome) = self.report(item, result, several_files, &mut tally);
-            worst = worst.max(outcome);
-            if let Printed::ReaderGone = print_to(self.report_to, report.as_bytes())? {
+        for (index, item) in items.iter().enumerate() {
+            let flight = board.start(&look.name(&item.input.short_name()));
+            let result = work_on_one_file_failing_alone(item, &flight);
+            drop(flight);
+            let skipped_before = tally.skipped;
+            let mut reported = self.report(&look, item, result, &mut tally);
+            board.finished(item.input.size(), tally.skipped == skipped_before);
+            if several_files && index > 0 && !self.json && matches!(self.words.finish, Finish::Read)
+            {
+                reported.to_report.insert(0, '\n');
+            }
+            worst = worst.max(reported.outcome);
+            let printed = board.above(|| self.print(&reported))?;
+            if let Printed::ReaderGone = printed {
+                board.clear();
                 return Ok(worst);
             }
         }
-        if several_files {
-            self.summarize(&tally, items.len())?;
+        board.clear();
+        if several_files || items.iter().any(|item| item.in_folder) {
+            self.summarize(&look, &tally, items.len(), started.elapsed())?;
         }
         Ok(worst)
     }
 
+    fn print(&self, reported: &Reported) -> Result<Printed> {
+        print_to(
+            Stream::Err,
+            reported.to_standard_error.as_bytes(),
+            Styled::Yes,
+        )?;
+        let styled = if self.json { Styled::No } else { Styled::Yes };
+        print_to(self.report_to, reported.to_report.as_bytes(), styled)
+    }
+
     fn report(
         &self,
+        look: &Look,
         item: &Item,
         result: Result<Done>,
-        several_files: bool,
         tally: &mut Tally,
-    ) -> (String, Outcome) {
+    ) -> Reported {
         match result {
-            Ok(done) => self.done(item, done, several_files, tally),
+            Ok(done) => self.done(look, item, done, tally),
             Err(error) => match error.downcast_ref::<OutputExists>() {
                 Some(OutputExists(output)) if item.in_folder => {
                     tally.skipped += 1;
-                    (self.skipped(item, output), Outcome::Done)
+                    self.skipped(look, item, output)
                 }
                 _ => {
                     tally.failed += 1;
-                    self.failed(item, &error)
+                    self.failed(look, item, &error)
                 }
             },
         }
     }
 
-    fn done(
-        &self,
-        item: &Item,
-        mut done: Done,
-        several_files: bool,
-        tally: &mut Tally,
-    ) -> (String, Outcome) {
+    fn done(&self, look: &Look, item: &Item, mut done: Done, tally: &mut Tally) -> Reported {
         tally.done += 1;
         tally.read += done.read;
         tally.written += done.written;
         let input = item.input.name();
+        let mut to_standard_error = String::new();
         let outcome = match &done.input_left {
             InputLeft::Removed => {
                 tally.removed += 1;
                 Outcome::Done
             }
-            InputLeft::RemovalFailed(_) => Outcome::Failed,
+            InputLeft::RemovalFailed(reason) => {
+                to_standard_error
+                    .push_str(&format!("{} {input} was kept, {reason}\n", warning_label()));
+                Outcome::Failed
+            }
             InputLeft::Untouched => Outcome::Done,
         };
+        match &done.shown {
+            Shown::Packed { report, .. } => {
+                to_standard_error.insert_str(0, &levels_that_failed(report));
+            }
+            Shown::Restored { .. } => tally.restored += 1,
+            Shown::Verified { .. } | Shown::Described(_) => {}
+        }
         if self.removing {
             done.json["input_removed"] = (done.input_left == InputLeft::Removed).into();
             if let InputLeft::RemovalFailed(reason) = &done.input_left {
                 done.json["removal_error"] = reason.as_str().into();
             }
-            done.text.push_str(&done.input_left.describe(&input));
         }
-        let report = if self.json {
+        let to_report = if self.json {
             format!("{}\n", done.json)
-        } else if several_files {
-            format!("== {input}\n{}", done.text)
         } else {
-            done.text
+            let mut text = shown_text(look, item, &done.shown);
+            if done.input_left == InputLeft::Removed {
+                text.push_str(&look.removed(&input));
+            }
+            text
         };
-        (report, outcome)
+        Reported {
+            to_report,
+            to_standard_error,
+            outcome,
+        }
     }
 
-    fn skipped(&self, item: &Item, output: &Path) -> String {
-        if !self.json {
-            return format!(
-                "skipped {}: {} exists\n",
-                item.input.name(),
-                output.display()
-            );
+    fn skipped(&self, look: &Look, item: &Item, output: &Path) -> Reported {
+        let to_report = if self.json {
+            let mut skipped = json!({
+                "input": item.input.json_name(),
+                "ok": true,
+                "skipped": true,
+                "output": output.display().to_string(),
+            });
+            if self.removing {
+                skipped["input_removed"] = false.into();
+            }
+            format!("{skipped}\n")
+        } else if look.details {
+            look.skipped(
+                &item.input.short_name(),
+                self.words.skipped,
+                &output.display().to_string(),
+            )
+        } else {
+            String::new()
+        };
+        Reported {
+            to_report,
+            to_standard_error: String::new(),
+            outcome: Outcome::Done,
         }
-        let mut skipped = json!({
-            "input": item.input.json_name(),
-            "ok": true,
-            "skipped": true,
-            "output": output.display().to_string(),
-        });
-        if self.removing {
-            skipped["input_removed"] = false.into();
-        }
-        format!("{skipped}\n")
     }
 
-    fn failed(&self, item: &Item, error: &anyhow::Error) -> (String, Outcome) {
+    fn failed(&self, look: &Look, item: &Item, error: &anyhow::Error) -> Reported {
         let outcome = Outcome::of(error);
-        eprintln!("error: {error:#}");
-        if !self.json {
-            return (String::new(), outcome);
+        let all_of_it = causes(error);
+        let short = in_short(error);
+        let to_standard_error = look.failed(
+            &item.input.short_name(),
+            short.as_deref().unwrap_or(&all_of_it),
+            short.as_ref().map(|_| all_of_it.as_str()),
+            tip_for(error),
+        );
+        let to_report = if self.json {
+            let mut failure = json!({
+                "input": item.input.json_name(),
+                "ok": false,
+                "error": format!("{error:#}"),
+                "exit_code": outcome.code(),
+            });
+            if self.removing {
+                failure["input_removed"] = false.into();
+            }
+            format!("{failure}\n")
+        } else {
+            String::new()
+        };
+        Reported {
+            to_report,
+            to_standard_error,
+            outcome,
         }
-        let mut failure = json!({
-            "input": item.input.json_name(),
-            "ok": false,
-            "error": format!("{error:#}"),
-            "exit_code": outcome.code(),
-        });
-        if self.removing {
-            failure["input_removed"] = false.into();
-        }
-        (format!("{failure}\n"), outcome)
     }
 
-    fn summarize(&self, tally: &Tally, files: usize) -> Result<()> {
-        let Tally {
-            done,
-            skipped,
-            failed,
-            read,
-            written,
-            removed,
-        } = tally;
-        let mut summary = format!(
-            "{files} files: {done} done, {skipped} skipped, {failed} failed; read {read} bytes, \
-             wrote {written} bytes"
-        );
-        if self.removing {
-            let kept = files as u64 - removed;
-            summary.push_str(&format!("; removed {removed}, kept {kept}"));
-        }
+    fn summarize(&self, look: &Look, tally: &Tally, files: usize, took: Duration) -> Result<()> {
+        let summary = look.summary(tally, files, &self.words, took);
         let json_lines_stay_alone_on_standard_output = self.json;
         let summary_to = if json_lines_stay_alone_on_standard_output {
             Stream::Err
         } else {
             self.report_to
         };
-        print_to(summary_to, format!("{summary}\n").as_bytes())?;
+        print_to(summary_to, summary.as_bytes(), Styled::Yes)?;
         Ok(())
+    }
+}
+
+fn shown_text(look: &Look, item: &Item, shown: &Shown) -> String {
+    let name = item.input.short_name();
+    let paths = |output: &str| Paths {
+        input: item.input.name(),
+        output: output.to_owned(),
+    };
+    match shown {
+        Shown::Packed { report, output } => look.packed(&name, report, &paths(output)),
+        Shown::Restored {
+            archive,
+            file,
+            sha256,
+            took,
+            output,
+        } => look.restored(&name, *archive, *file, sha256, *took, &paths(output)),
+        Shown::Verified { file, sha256, took } => look.verified(&name, *file, sha256, *took),
+        Shown::Described(info) => look.described(&name, info),
     }
 }
 
@@ -1311,18 +1753,24 @@ fn pack_one(
     target: &Target,
     options: &PackOptions<'_>,
     remove_original: bool,
+    flight: &InFlight,
 ) -> Result<Done> {
     target.refuse_existing_before_the_work_starts()?;
+    flight.doing("reading");
     let bytes = input.read()?;
     let name = input.name();
+    let packing = if options.verify {
+        "packing and checking"
+    } else {
+        "packing"
+    };
+    flight.doing(&format!("{packing} {}", look::bytes(bytes.len() as u64)));
     let Packed { archive, report } =
-        with_spinner_on_terminal(format!("packing {name} ({} bytes)", bytes.len()), || {
-            archive::pack(&bytes, options)
-        })
-        .with_context(|| format!("packing {name}"))?;
+        archive::pack(&bytes, options).with_context(|| format!("packing {name}"))?;
+    flight.doing("writing");
     target.write(&archive)?;
-    warn_on_standard_error_of_levels_that_failed(&report);
     let input_left = if remove_original {
+        flight.doing("proving the archive on disk before removing the original");
         let original = Fingerprint::of(&bytes);
         let restored_from_disk = |on_disk: Vec<u8>| Ok(archive::unpack(&on_disk)?);
         remove_input_once_proven(input, target, &original, &original, restored_from_disk)?
@@ -1332,17 +1780,27 @@ fn pack_one(
     Ok(Done {
         read: bytes.len() as u64,
         written: archive.len() as u64,
-        text: format!("{report}\nwrote {}\n", target.name()),
         json: pack_json(input, target, &report),
+        shown: Shown::Packed {
+            report: Box::new(report),
+            output: target.name(),
+        },
         input_left,
     })
 }
 
-fn unpack_one(input: &Input, target: &Target, remove_archive: bool) -> Result<Done> {
+fn unpack_one(
+    input: &Input,
+    target: &Target,
+    remove_archive: bool,
+    flight: &InFlight,
+) -> Result<Done> {
     target.refuse_existing_before_the_work_starts()?;
-    let (archive, file) = restore(input)?;
+    let (archive, file, took) = restore(input, flight)?;
+    flight.doing("writing");
     target.write(&file)?;
     let input_left = if remove_archive {
+        flight.doing("proving the replay on disk before removing the archive");
         let info = archive::inspect(&archive)?;
         let recorded = Fingerprint {
             bytes: info.original,
@@ -1357,11 +1815,13 @@ fn unpack_one(input: &Input, target: &Target, remove_archive: bool) -> Result<Do
     Ok(Done {
         read: archive.len() as u64,
         written: file.len() as u64,
-        text: format!(
-            "restored {} bytes  sha256 {sha}\nwrote {}\n",
-            file.len(),
-            target.name()
-        ),
+        shown: Shown::Restored {
+            archive: archive.len() as u64,
+            file: file.len() as u64,
+            sha256: sha.clone(),
+            took,
+            output: target.name(),
+        },
         json: json!({
             "input": input.json_name(),
             "ok": true,
@@ -1373,13 +1833,17 @@ fn unpack_one(input: &Input, target: &Target, remove_archive: bool) -> Result<Do
     })
 }
 
-fn verify_one(input: &Input) -> Result<Done> {
-    let (archive, file) = restore(input)?;
+fn verify_one(input: &Input, flight: &InFlight) -> Result<Done> {
+    let (archive, file, took) = restore(input, flight)?;
     let sha = hex(&Sha256::digest(&file));
     Ok(Done {
         read: archive.len() as u64,
         written: 0,
-        text: format!("ok: restores to {} bytes  sha256 {sha}\n", file.len()),
+        shown: Shown::Verified {
+            file: file.len() as u64,
+            sha256: sha.clone(),
+            took,
+        },
         json: json!({
             "input": input.json_name(),
             "ok": true,
@@ -1390,44 +1854,31 @@ fn verify_one(input: &Input) -> Result<Done> {
     })
 }
 
-fn info_one(input: &Input) -> Result<Done> {
+fn info_one(input: &Input, flight: &InFlight) -> Result<Done> {
+    flight.doing("reading");
     let bytes = input.read()?;
     let info = archive::inspect(&bytes).with_context(|| format!("reading {}", input.name()))?;
     Ok(Done {
         read: bytes.len() as u64,
         written: 0,
-        text: info_text(&info),
         json: info_json(input, &info),
+        shown: Shown::Described(Box::new(info)),
         input_left: InputLeft::Untouched,
     })
-}
-
-fn with_spinner_on_terminal<T>(message: String, work: impl FnOnce() -> T) -> T {
-    let spinner = if io::stderr().is_terminal() {
-        ProgressBar::new_spinner()
-    } else {
-        ProgressBar::hidden()
-    };
-    if let Ok(style) = ProgressStyle::with_template("{spinner} {msg} {elapsed}") {
-        spinner.set_style(style);
-    }
-    spinner.set_message(message);
-    spinner.enable_steady_tick(Duration::from_millis(120));
-    let result = work();
-    spinner.finish_and_clear();
-    result
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("reading {}", path.display()))
 }
 
-fn restore(input: &Input) -> Result<(Vec<u8>, Vec<u8>)> {
+fn restore(input: &Input, flight: &InFlight) -> Result<(Vec<u8>, Vec<u8>, Duration)> {
+    flight.doing("reading");
     let bytes = input.read()?;
     let name = input.name();
-    let file = with_spinner_on_terminal(format!("restoring {name}"), || archive::unpack(&bytes))
-        .with_context(|| format!("restoring {name}"))?;
-    Ok((bytes, file))
+    flight.doing(&format!("restoring {}", look::bytes(bytes.len() as u64)));
+    let started = Instant::now();
+    let file = archive::unpack(&bytes).with_context(|| format!("restoring {name}"))?;
+    Ok((bytes, file, started.elapsed()))
 }
 
 fn remove_input_once_proven(
@@ -1460,11 +1911,7 @@ fn remove_once_proven(
     }
     Ok(match remove(input) {
         Ok(()) => InputLeft::Removed,
-        Err(error) => {
-            let reason = format!("removing it failed: {error}");
-            eprintln!("warning: {} was kept, {reason}", input.display());
-            InputLeft::RemovalFailed(reason)
-        }
+        Err(error) => InputLeft::RemovalFailed(format!("removing it failed: {error}")),
     })
 }
 
@@ -1564,17 +2011,20 @@ fn temporary_name(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(hidden))
 }
 
-fn warn_on_standard_error_of_levels_that_failed(report: &Report) {
-    for step in &report.stepped_down {
-        let missing_from_this_build = matches!(step.reason, LevelError::NoCodec);
-        if !missing_from_this_build {
-            eprintln!(
-                "warning: level {} failed and was not used: {}",
+fn levels_that_failed(report: &Report) -> String {
+    report
+        .stepped_down
+        .iter()
+        .filter(|step| !matches!(step.reason, LevelError::NoCodec))
+        .map(|step| {
+            format!(
+                "{} level {} failed and was not used: {}\n",
+                warning_label(),
                 step.level.name(),
                 step.reason
-            );
-        }
-    }
+            )
+        })
+        .collect()
 }
 
 fn columns_json(columns: &[ColumnSize], name: impl Fn(ColumnKey) -> String) -> Value {
@@ -1690,54 +2140,10 @@ fn info_json(archive: &Input, info: &Info) -> Value {
     })
 }
 
-fn codecs_text(codecs: &[KnownCodec]) -> String {
-    codecs
-        .iter()
-        .map(|known| format!("codec     {}, {}\n", known.codec, known.name))
-        .collect()
-}
-
-fn info_text(info: &Info) -> String {
-    let verified = if info.verified {
-        "yes, restored and compared by pack"
-    } else {
-        "NO: packed with --no-verify; run verify before trusting it"
-    };
-    let mut text = format!(
-        "original  {:>12} bytes  sha256 {}\narchive   {:>12} bytes\nlevel     {}\nprofile   {}\nverified  {verified}\nformat    experimental, container version {}\nwritten   by version {}\n{}\n{:<26}{:>9}{:>13}{:>13}\n",
-        info.original,
-        hex(&info.sha256),
-        info.archive,
-        info.level.name(),
-        info.profile.name(),
-        info.container_version,
-        info.written_by,
-        codecs_text(&info.codecs),
-        "column",
-        "coding",
-        "raw bytes",
-        "coded bytes"
-    );
-    for column in &info.columns {
-        text.push_str(&format!(
-            "{:<26}{:>9}{:>13}{:>13}\n",
-            column_name(column.key),
-            column.coding.name(),
-            column.raw,
-            column.coded
-        ));
-    }
-    if info.columns.iter().any(|c| c.key.layer == Layer::Entity) {
-        text.push_str(
-            "\nEntity columns are named by number here: their names come from walking\nthe replay, which `pack` does and `info` does not.\n",
-        );
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use remcoder::backend::BackendError;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("remcoder-{name}-{}", std::process::id()));
@@ -1877,6 +2283,30 @@ mod tests {
         assert!(prove_on_disk(&output, &as_packed, restoring_fails).is_err());
         assert!(prove_on_disk(&dir.join("missing"), &as_packed, Ok).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_column_is_named_in_words_and_said_once() {
+        let damaged = UnpackError::Columns(BackendError::Column {
+            key: ColumnKey::new(Layer::Entity, 7),
+            problem: "its compressed data is damaged",
+        });
+        let error = anyhow::Error::new(damaged).context("restoring a.dem.remc");
+        assert_eq!(
+            causes(&error),
+            "restoring a.dem.remc: the archive is damaged: entity column 7 is damaged: its \
+             compressed data is damaged"
+        );
+        assert_eq!(
+            in_short(&error).as_deref(),
+            Some("the archive is damaged and cannot be restored")
+        );
+        assert_eq!(Outcome::of(&error).code(), 3);
+        let not_ours = anyhow::Error::new(UnpackError::NotAnArchive).context("restoring a.dem");
+        assert_eq!(
+            in_short(&not_ours).as_deref(),
+            Some("not a remcoder archive")
+        );
     }
 
     #[test]
