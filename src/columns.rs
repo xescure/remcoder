@@ -305,8 +305,14 @@ impl IntBytes {
     pub fn read_at(&self, at: usize) -> Option<(u64, usize)> {
         match self.layout {
             IntLayout::Varint => {
+                let rest = self.bytes.get(at..)?;
+                if let Some(&byte) = rest.first()
+                    && byte < 0x80
+                {
+                    return Some((u64::from(byte), at + 1));
+                }
                 let mut value = 0u64;
-                for (i, &byte) in self.bytes.get(at..)?.iter().enumerate() {
+                for (i, &byte) in rest.iter().enumerate() {
                     let shift = u32::try_from(i * 7).ok()?;
                     value |= u64::from(byte & 0x7f).checked_shl(shift)?;
                     if byte < 0x80 {
@@ -396,16 +402,140 @@ impl From<&Stored> for Column {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct ColumnStore(BTreeMap<ColumnKey, Stored>);
+#[derive(Default)]
+pub struct ColumnStore {
+    position_by_key: FxHashMap<ColumnKey, u32>,
+    columns: Vec<(ColumnKey, Stored)>,
+    checkpoint: Option<Checkpoint>,
+}
+
+#[derive(Default)]
+struct Checkpoint {
+    active: bool,
+    columns_before: usize,
+    lengths_before_first_touch: Vec<(u32, Length)>,
+    generation: u64,
+    touched_in_generation: Vec<u64>,
+    kind_conflicts: Vec<KindConflict>,
+    discarded_ints: IntBytes,
+    discarded_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct KindConflict {
+    key: ColumnKey,
+    written: Kind,
+    held: Kind,
+}
+
+#[derive(Clone, Copy)]
+enum Length {
+    Ints {
+        bytes: usize,
+        count: usize,
+        largest: u64,
+    },
+    Bytes(usize),
+}
+
+impl Checkpoint {
+    fn forget(&mut self) {
+        self.active = false;
+        self.columns_before = 0;
+        self.lengths_before_first_touch.clear();
+        self.kind_conflicts.clear();
+        self.discarded_ints = IntBytes::default();
+        self.discarded_bytes.clear();
+    }
+
+    fn remember(&mut self, at: u32, stored: &mut Stored) {
+        let i = at as usize;
+        if i >= self.columns_before {
+            return;
+        }
+        if self.touched_in_generation.len() < self.columns_before {
+            self.touched_in_generation.resize(self.columns_before, 0);
+        }
+        if self.touched_in_generation[i] == self.generation {
+            return;
+        }
+        self.touched_in_generation[i] = self.generation;
+        let length = match stored {
+            Stored::Ints(ints) => {
+                ints.convert_to_varints();
+                Length::Ints {
+                    bytes: ints.bytes.len(),
+                    count: ints.count,
+                    largest: ints.largest,
+                }
+            }
+            Stored::Bytes(bytes) => Length::Bytes(bytes.len()),
+        };
+        self.lengths_before_first_touch.push((at, length));
+    }
+}
 
 impl ColumnStore {
+    fn position(&mut self, key: ColumnKey, empty: impl FnOnce() -> Stored) -> u32 {
+        match self.position_by_key.get(&key) {
+            Some(&at) => at,
+            None => {
+                let at = self.columns.len() as u32;
+                self.columns.push((key, empty()));
+                self.position_by_key.insert(key, at);
+                at
+            }
+        }
+    }
+
+    fn written_aside(
+        &mut self,
+        key: ColumnKey,
+        at: u32,
+        written: Kind,
+    ) -> Result<bool, SplitError> {
+        let Some(checkpoint) = &mut self.checkpoint else {
+            return Ok(false);
+        };
+        if at as usize >= checkpoint.columns_before {
+            return Ok(false);
+        }
+        let earlier = checkpoint.kind_conflicts.iter().find(|c| c.key == key);
+        if let Some(conflict) = earlier {
+            return match conflict.written == written {
+                true => Ok(true),
+                false => Err(SplitError::KindMismatch {
+                    key,
+                    held: conflict.written,
+                    appended: written,
+                }),
+            };
+        }
+        let held = self.columns[at as usize].1.kind();
+        if held == written {
+            return Ok(false);
+        }
+        checkpoint
+            .kind_conflicts
+            .push(KindConflict { key, written, held });
+        Ok(true)
+    }
+
     fn ints_mut(&mut self, key: ColumnKey) -> Result<&mut IntBytes, SplitError> {
-        match self
-            .0
-            .entry(key)
-            .or_insert_with(|| Stored::Ints(IntBytes::default()))
-        {
+        let at = self.position(key, || Stored::Ints(IntBytes::default()));
+        let aside = self.written_aside(key, at, Kind::Ints)?;
+        let Self {
+            columns,
+            checkpoint,
+            ..
+        } = self;
+        let stored = &mut columns[at as usize].1;
+        match (aside, checkpoint) {
+            (true, Some(checkpoint)) => return Ok(&mut checkpoint.discarded_ints),
+            (_, Some(checkpoint)) => checkpoint.remember(at, stored),
+            (_, None) => {}
+        }
+        match stored {
             Stored::Ints(ints) => Ok(ints),
             Stored::Bytes(_) => Err(SplitError::KindMismatch {
                 key,
@@ -416,11 +546,20 @@ impl ColumnStore {
     }
 
     fn bytes_mut(&mut self, key: ColumnKey) -> Result<&mut Vec<u8>, SplitError> {
-        match self
-            .0
-            .entry(key)
-            .or_insert_with(|| Stored::Bytes(Vec::new()))
-        {
+        let at = self.position(key, || Stored::Bytes(Vec::new()));
+        let aside = self.written_aside(key, at, Kind::Bytes)?;
+        let Self {
+            columns,
+            checkpoint,
+            ..
+        } = self;
+        let stored = &mut columns[at as usize].1;
+        match (aside, checkpoint) {
+            (true, Some(checkpoint)) => return Ok(&mut checkpoint.discarded_bytes),
+            (_, Some(checkpoint)) => checkpoint.remember(at, stored),
+            (_, None) => {}
+        }
+        match stored {
             Stored::Bytes(bytes) => Ok(bytes),
             Stored::Ints(_) => Err(SplitError::KindMismatch {
                 key,
@@ -441,23 +580,26 @@ impl ColumnStore {
     }
 
     pub fn push_ints(&mut self, key: ColumnKey, ints: IntBytes) -> Result<(), SplitError> {
-        match self.0.get(&key) {
-            None if ints.is_empty() => {}
+        match self.position_by_key.get(&key) {
+            None if ints.is_empty() => Ok(()),
             None => {
-                self.0.insert(key, Stored::Ints(ints));
+                self.position(key, || Stored::Ints(ints));
+                Ok(())
             }
-            Some(_) => self.ints_mut(key)?.extend(ints.iter()),
+            Some(_) => {
+                self.ints_mut(key)?.extend(ints.iter());
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     pub fn append(&mut self, more: Columns) -> Result<(), SplitError> {
         for (key, column) in more.0 {
             match column {
                 Column::Ints(ints) => self.ints_mut(key)?.extend(ints),
-                Column::Bytes(bytes) => match self.0.get_mut(&key) {
+                Column::Bytes(bytes) => match self.position_by_key.get(&key) {
                     None => {
-                        self.0.insert(key, Stored::Bytes(bytes));
+                        self.position(key, || Stored::Bytes(bytes));
                     }
                     Some(_) => self.bytes_mut(key)?.extend_from_slice(&bytes),
                 },
@@ -466,18 +608,106 @@ impl ColumnStore {
         Ok(())
     }
 
+    pub fn checkpoint(&mut self) {
+        let mut checkpoint = self.checkpoint.take().unwrap_or_default();
+        checkpoint.forget();
+        checkpoint.active = true;
+        checkpoint.columns_before = self.columns.len();
+        checkpoint.generation += 1;
+        self.checkpoint = Some(checkpoint);
+    }
+
+    pub fn commit(&mut self) -> Result<(), SplitError> {
+        let Some(checkpoint) = &mut self.checkpoint else {
+            return Ok(());
+        };
+        let first_conflict = checkpoint
+            .kind_conflicts
+            .iter()
+            .min_by_key(|conflict| conflict.key)
+            .copied();
+        checkpoint.forget();
+        match first_conflict {
+            None => Ok(()),
+            Some(KindConflict { key, written, held }) => Err(SplitError::KindMismatch {
+                key,
+                held,
+                appended: written,
+            }),
+        }
+    }
+
+    pub fn roll_back(&mut self) {
+        let Some(checkpoint) = self.checkpoint.as_mut().filter(|c| c.active) else {
+            return;
+        };
+        for &(at, length) in &checkpoint.lengths_before_first_touch {
+            match (&mut self.columns[at as usize].1, length) {
+                (
+                    Stored::Ints(ints),
+                    Length::Ints {
+                        bytes,
+                        count,
+                        largest,
+                    },
+                ) => {
+                    ints.bytes.truncate(bytes);
+                    ints.count = count;
+                    ints.largest = largest;
+                }
+                (Stored::Bytes(held), Length::Bytes(len)) => held.truncate(len),
+                _ => {}
+            }
+        }
+        for (key, _) in self.columns.drain(checkpoint.columns_before..) {
+            self.position_by_key.remove(&key);
+        }
+        checkpoint.forget();
+    }
+
     pub fn get(&self, key: &ColumnKey) -> Option<&Stored> {
-        self.0.get(key)
+        self.position_by_key
+            .get(key)
+            .map(|&at| &self.columns[at as usize].1)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&ColumnKey, &Stored)> {
-        self.0.iter()
+        let mut in_key_order: Vec<&(ColumnKey, Stored)> = self.columns.iter().collect();
+        in_key_order.sort_unstable_by_key(|(key, _)| *key);
+        in_key_order.into_iter().map(|(key, stored)| (key, stored))
+    }
+
+    fn keys(&self) -> impl Iterator<Item = ColumnKey> + '_ {
+        self.columns.iter().map(|(key, _)| *key)
+    }
+}
+
+impl PartialEq for ColumnStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.columns.len() == other.columns.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for ColumnStore {}
+
+impl fmt::Debug for ColumnStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
     }
 }
 
 impl FromIterator<(ColumnKey, Stored)> for ColumnStore {
     fn from_iter<T: IntoIterator<Item = (ColumnKey, Stored)>>(columns: T) -> Self {
-        Self(columns.into_iter().collect())
+        let mut store = Self::default();
+        for (key, stored) in columns {
+            match store.position_by_key.get(&key) {
+                Some(&at) => store.columns[at as usize].1 = stored,
+                None => {
+                    store.position(key, || stored);
+                }
+            }
+        }
+        store
     }
 }
 
@@ -508,6 +738,7 @@ pub trait ColumnWriter {
     fn push_ints(&mut self, key: ColumnKey, ints: IntBytes) -> Result<(), SplitError> {
         ints.iter().try_for_each(|value| self.push_int(key, value))
     }
+    fn append_columns(&mut self, more: Columns) -> Result<(), SplitError>;
 }
 
 impl ColumnWriter for Columns {
@@ -517,6 +748,10 @@ impl ColumnWriter for Columns {
 
     fn push_bytes(&mut self, key: ColumnKey, bytes: &[u8]) -> Result<(), SplitError> {
         Columns::push_bytes(self, key, bytes)
+    }
+
+    fn append_columns(&mut self, more: Columns) -> Result<(), SplitError> {
+        Columns::append(self, more)
     }
 }
 
@@ -532,11 +767,17 @@ impl ColumnWriter for ColumnStore {
     fn push_ints(&mut self, key: ColumnKey, ints: IntBytes) -> Result<(), SplitError> {
         ColumnStore::push_ints(self, key, ints)
     }
+
+    fn append_columns(&mut self, more: Columns) -> Result<(), SplitError> {
+        ColumnStore::append(self, more)
+    }
 }
 
 pub struct ColumnReader<'a> {
     source: Source<'a>,
-    cursors: FxHashMap<ColumnKey, Cursor<'a>>,
+    cursors: Vec<Cursor<'a>>,
+    cursor_by_key: FxHashMap<ColumnKey, u32>,
+    last_read: Option<(ColumnKey, u32)>,
 }
 
 struct Cursor<'a> {
@@ -574,7 +815,11 @@ impl<'a> Source<'a> {
     fn keys(self) -> Vec<ColumnKey> {
         match self {
             Source::Plain(columns) => columns.0.keys().copied().collect(),
-            Source::Stored(store) => store.0.keys().copied().collect(),
+            Source::Stored(store) => {
+                let mut keys: Vec<ColumnKey> = store.keys().collect();
+                keys.sort_unstable();
+                keys
+            }
         }
     }
 }
@@ -600,23 +845,39 @@ impl<'a> ColumnReader<'a> {
     pub fn new(columns: &'a Columns) -> Self {
         Self {
             source: Source::Plain(columns),
-            cursors: FxHashMap::default(),
+            cursors: Vec::new(),
+            cursor_by_key: FxHashMap::default(),
+            last_read: None,
         }
     }
 
     pub fn stored(store: &'a ColumnStore) -> Self {
         Self {
             source: Source::Stored(store),
-            cursors: FxHashMap::default(),
+            cursors: Vec::new(),
+            cursor_by_key: FxHashMap::default(),
+            last_read: None,
         }
     }
 
     fn cursor(&mut self, key: ColumnKey) -> &mut Cursor<'a> {
-        let source = self.source;
-        self.cursors.entry(key).or_insert_with(|| Cursor {
-            view: source.view(key),
-            at: 0,
-        })
+        let at = match self.last_read {
+            Some((last, at)) if last == key => at,
+            _ => {
+                let source = self.source;
+                let cursors = &mut self.cursors;
+                let at = *self.cursor_by_key.entry(key).or_insert_with(|| {
+                    cursors.push(Cursor {
+                        view: source.view(key),
+                        at: 0,
+                    });
+                    (cursors.len() - 1) as u32
+                });
+                self.last_read = Some((key, at));
+                at
+            }
+        };
+        &mut self.cursors[at as usize]
     }
 
     pub fn int(&mut self, key: ColumnKey) -> Result<u64, JoinError> {
@@ -672,7 +933,11 @@ impl<'a> ColumnReader<'a> {
     }
 
     pub fn is_at_end(&self, key: ColumnKey) -> bool {
-        match self.cursors.get(&key) {
+        match self
+            .cursor_by_key
+            .get(&key)
+            .map(|&at| &self.cursors[at as usize])
+        {
             Some(cursor) => cursor.at == cursor.view.map_or(0, View::end),
             None => self.source.view(key).map_or(0, View::end) == 0,
         }
@@ -957,6 +1222,85 @@ mod tests {
         let nothing = ColumnKey::new(Layer::Entity, 100);
         together.push_ints(nothing, IntBytes::default()).unwrap();
         assert_eq!(together, one_by_one);
+    }
+
+    #[test]
+    fn a_store_rolled_back_to_its_checkpoint_is_as_it_was_and_a_commit_keeps_everything() {
+        let before = ColumnStore::from(sample());
+        let mut store = ColumnStore::from(sample());
+        let mut fixed = ColumnStore::from_iter([(
+            ABSENT,
+            Stored::Ints(IntBytes::from_bytes(IntLayout::Fixed(2), vec![2, 1]).unwrap()),
+        )]);
+        for (store, before) in [(&mut store, &before), (&mut fixed, &ColumnStore::default())] {
+            store.checkpoint();
+            store.push_int(INTS, u64::MAX).unwrap();
+            store.push_int(INTS, 3).unwrap();
+            store.push_bytes(BYTES, b"more").unwrap();
+            store.push_int(ABSENT, 1 << 40).unwrap();
+            store
+                .push_bytes(ColumnKey::new(Layer::Snappy, 4), b"new")
+                .unwrap();
+            store.roll_back();
+            if before.get(&ABSENT).is_none() {
+                assert_eq!(
+                    store.get(&INTS).map(Stored::len),
+                    before.get(&INTS).map(Stored::len)
+                );
+            }
+            assert_eq!(store.get(&ColumnKey::new(Layer::Snappy, 4)), None);
+        }
+        assert_eq!(store, before);
+        assert_eq!(
+            fixed.get(&ABSENT).map(Column::from),
+            Some(Column::Ints(vec![0x102]))
+        );
+
+        let mut kept = ColumnStore::from(sample());
+        kept.checkpoint();
+        kept.push_int(INTS, 3).unwrap();
+        kept.push_bytes(ABSENT, b"new").unwrap();
+        kept.commit().unwrap();
+        kept.push_int(INTS, 4).unwrap();
+        kept.roll_back();
+        let mut expected = sample();
+        expected.push_int(INTS, 3).unwrap();
+        expected.push_bytes(ABSENT, b"new").unwrap();
+        expected.push_int(INTS, 4).unwrap();
+        assert_eq!(Columns::from(&kept), expected);
+    }
+
+    #[test]
+    fn a_kind_clash_with_a_column_from_before_the_checkpoint_fails_the_commit_not_the_write() {
+        let mut store = ColumnStore::from(sample());
+        store.checkpoint();
+        store.push_bytes(INTS, b"x").unwrap();
+        store.push_bytes(INTS, b"y").unwrap();
+        assert!(matches!(
+            store.push_int(INTS, 1),
+            Err(SplitError::KindMismatch {
+                key: INTS,
+                held: Kind::Bytes,
+                appended: Kind::Ints
+            })
+        ));
+        store.push_int(BYTES, 1).unwrap();
+        assert!(matches!(
+            store.commit(),
+            Err(SplitError::KindMismatch {
+                key: INTS,
+                held: Kind::Ints,
+                appended: Kind::Bytes
+            })
+        ));
+
+        let mut refused = ColumnStore::from(sample());
+        refused.checkpoint();
+        refused.push_bytes(INTS, b"x").unwrap();
+        refused.roll_back();
+        refused.checkpoint();
+        refused.commit().unwrap();
+        assert_eq!(refused, ColumnStore::from(sample()));
     }
 
     #[test]

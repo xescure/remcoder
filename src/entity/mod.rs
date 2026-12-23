@@ -46,7 +46,7 @@ pub trait EntityCodec {
         fields: &PacketEntities,
         entity_data: &[u8],
         serialized_entities: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError>;
     fn join(
         &mut self,
@@ -347,12 +347,12 @@ impl Entities {
         &mut self,
         scratch: Columns,
         rows: Vec<PendingSeriesRow>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         for (key, kind, series, value) in rows {
             self.split_side_stash.push(key, kind, series, value);
         }
-        out.append(scratch)
+        out.append_columns(scratch)
     }
 
     pub fn column_name(&self, id: u64) -> String {
@@ -395,7 +395,7 @@ impl Entities {
         fields: &PacketEntities,
         data: &[u8],
         serialized_entities: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), Refusal> {
         self.clear_poison_on_full_update(fields);
         if self.poisoned_until_full_update {
@@ -531,7 +531,7 @@ impl EntityCodec for Entities {
         fields: &PacketEntities,
         data: &[u8],
         serialized_entities: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         Ok(self.split_message(fields, data, serialized_entities, out)?)
     }

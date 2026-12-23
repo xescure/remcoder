@@ -192,7 +192,7 @@ impl EntityCodec for RefusesEveryOtherAndRecordsObserved {
         f: &PacketEntities,
         data: &[u8],
         serialized: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         self.calls += 1;
         assert_eq!((f.updated_entries, f.is_delta), (3, false));

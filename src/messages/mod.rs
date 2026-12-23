@@ -9,9 +9,7 @@ pub mod wire;
 use std::collections::BTreeMap;
 
 use crate::codec::FrameCodec;
-use crate::columns::{
-    ColumnKey, ColumnReader, ColumnWriter, Columns, JoinError, Layer, SplitError,
-};
+use crate::columns::{ColumnKey, ColumnReader, ColumnWriter, JoinError, Layer, SplitError};
 use crate::entity::{EntityCodec, Joined, ObserveError, PacketEntities};
 use keys::{Kind, Path, Top};
 use wire::{Field, Value, WireError};
@@ -233,7 +231,7 @@ impl<E: EntityCodec> MessageCodec<E> {
         top: Top,
         path: Path,
         handed: bool,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         let tags = keys::key(Kind::Tag, top, path);
         for (number, node) in tree {
@@ -278,7 +276,7 @@ impl<E: EntityCodec> MessageCodec<E> {
     fn split_entities(
         &mut self,
         tree: &[(u32, Node<'_>)],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<EntityForm, SplitError> {
         let bytes_of_field = |field: u32| -> Vec<&[u8]> {
             tree.iter()
@@ -314,7 +312,7 @@ impl<E: EntityCodec> MessageCodec<E> {
         Ok(form)
     }
 
-    fn split_packet(&mut self, data: &[u8], out: &mut Columns) -> Result<(), SplitError> {
+    fn split_packet(&mut self, data: &[u8], out: &mut dyn ColumnWriter) -> Result<(), SplitError> {
         let top = Top::Packet;
         let root = Path::ROOT;
         match bits::parse(data) {
@@ -342,7 +340,7 @@ impl<E: EntityCodec> MessageCodec<E> {
         &mut self,
         kind: u32,
         payload: &[u8],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         let top = Top::Message(kind);
         let root = Path::ROOT;
@@ -560,11 +558,11 @@ impl<E: EntityCodec> MessageCodec<E> {
     }
 }
 
-fn push_fixed32(out: &mut Columns, key: ColumnKey, v: u32) -> Result<(), SplitError> {
+fn push_fixed32(out: &mut dyn ColumnWriter, key: ColumnKey, v: u32) -> Result<(), SplitError> {
     out.push_int(key, u64::from(v))
 }
 
-fn push_fixed64(out: &mut Columns, key: ColumnKey, v: u64) -> Result<(), SplitError> {
+fn push_fixed64(out: &mut dyn ColumnWriter, key: ColumnKey, v: u64) -> Result<(), SplitError> {
     out.push_int(key, v)
 }
 
@@ -662,7 +660,7 @@ impl<E: EntityCodec> FrameCodec for MessageCodec<E> {
         command: u32,
         tick: u32,
         body: &[u8],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         self.frame_tick = tick;
         let kind = command & !COMPRESSED_FLAG;
@@ -753,7 +751,7 @@ impl EntityCodec for RawEntityData {
         _fields: &PacketEntities,
         entity_data: &[u8],
         serialized_entities: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         out.push_int(ENTITY_LEN, entity_data.len() as u64)?;
         out.push_bytes(ENTITY_BYTES, entity_data)?;
