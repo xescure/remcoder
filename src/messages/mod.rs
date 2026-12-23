@@ -198,31 +198,33 @@ impl<E: EntityCodec> MessageCodec<E> {
         scope: Scope,
         depth: usize,
     ) -> Result<Vec<(u32, Node<'a>)>, WireError> {
-        let fields = wire::read_message(b)?;
-        Ok(fields
-            .into_iter()
-            .map(|Field { number, value }| {
-                let node = match value {
-                    Value::Len(s) => match (self.special(schema, number), child(schema, number)) {
-                        (Some(Special::PacketData), _) => Node::PacketData(s),
-                        (Some(Special::EntityData), _) => Node::EntityData(s),
-                        (Some(Special::SoundParams), _) => Node::SoundParams(s),
-                        (None, Some(c)) if depth < MAX_NESTING_DEPTH => {
-                            match self.tree(s, Some(c), scope, depth + 1) {
-                                Ok(t) => Node::Message(t),
-                                Err(e) => {
-                                    self.report.count(scope, Fallback::FieldAsBytes(e), s.len());
-                                    Node::BytesNotMessage(s)
-                                }
-                            }
+        let mut nodes = Vec::new();
+        let mut pos = 0;
+        while pos < b.len() {
+            let Field { number, value } = wire::read_field(b, &mut pos)?;
+            nodes.push((number, Node::Scalar(value)));
+        }
+        for (number, node) in &mut nodes {
+            let Node::Scalar(Value::Len(s)) = *node else {
+                continue;
+            };
+            *node = match (self.special(schema, *number), child(schema, *number)) {
+                (Some(Special::PacketData), _) => Node::PacketData(s),
+                (Some(Special::EntityData), _) => Node::EntityData(s),
+                (Some(Special::SoundParams), _) => Node::SoundParams(s),
+                (None, Some(c)) if depth < MAX_NESTING_DEPTH => {
+                    match self.tree(s, Some(c), scope, depth + 1) {
+                        Ok(t) => Node::Message(t),
+                        Err(e) => {
+                            self.report.count(scope, Fallback::FieldAsBytes(e), s.len());
+                            Node::BytesNotMessage(s)
                         }
-                        (None, _) => Node::Bytes(s),
-                    },
-                    v => Node::Scalar(v),
-                };
-                (number, node)
-            })
-            .collect())
+                    }
+                }
+                (None, _) => Node::Bytes(s),
+            };
+        }
+        Ok(nodes)
     }
 
     fn emit(
@@ -404,14 +406,14 @@ impl<E: EntityCodec> MessageCodec<E> {
         }
     }
 
-    fn join_fields(
+    fn join_fields<'a>(
         &mut self,
-        cols: &mut ColumnReader<'_>,
+        cols: &mut ColumnReader<'a>,
         top: Top,
         path: Path,
         schema: Option<u16>,
         depth: usize,
-    ) -> Result<Vec<(u32, Rebuilt)>, JoinError> {
+    ) -> Result<Vec<(u32, Rebuilt<'a>)>, JoinError> {
         let tags = keys::key(Kind::Tag, top, path);
         let mut fields = Vec::new();
         loop {
@@ -453,7 +455,7 @@ impl<E: EntityCodec> MessageCodec<E> {
                         let n = cols.int(keys::key(Kind::Len, top, at))?;
                         let n = usize::try_from(n)
                             .map_err(|_| JoinError::invalid(Layer::Message, "length"))?;
-                        Rebuilt::Len(cols.bytes(keys::key(Kind::Bytes, top, at), n)?.to_vec())
+                        Rebuilt::Borrowed(cols.bytes(keys::key(Kind::Bytes, top, at), n)?)
                     }
                 },
                 _ => return Err(JoinError::invalid(Layer::Message, "wire type")),
@@ -484,10 +486,10 @@ impl<E: EntityCodec> MessageCodec<E> {
         }
     }
 
-    fn join_entities(
+    fn join_entities<'a>(
         &mut self,
-        mut fields: Vec<(u32, Rebuilt)>,
-        cols: &mut ColumnReader<'_>,
+        mut fields: Vec<(u32, Rebuilt<'a>)>,
+        cols: &mut ColumnReader<'a>,
     ) -> Result<Vec<u8>, JoinError> {
         let top = Top::Message(PACKET_ENTITIES);
         let form = cols.int(entity_form_key())?;
@@ -583,23 +585,42 @@ fn raw(cols: &mut ColumnReader<'_>, top: Top) -> Result<Vec<u8>, JoinError> {
         .to_vec())
 }
 
-enum Rebuilt {
+enum Rebuilt<'a> {
     Varint(u64),
     Fixed64(u64),
     Fixed32(u32),
     Len(Vec<u8>),
+    Borrowed(&'a [u8]),
     BareTag,
     EntityDataPending,
 }
 
-fn encode(fields: &[(u32, Rebuilt)]) -> Result<Vec<u8>, JoinError> {
-    let mut out = Vec::new();
+fn encoded_len(fields: &[(u32, Rebuilt<'_>)]) -> usize {
+    fields
+        .iter()
+        .map(|(number, v)| {
+            let tag = wire::varint_len(u64::from(*number) << 3);
+            tag + match v {
+                Rebuilt::Varint(x) => wire::varint_len(*x),
+                Rebuilt::Fixed64(_) => 8,
+                Rebuilt::Fixed32(_) => 4,
+                Rebuilt::Len(b) => wire::varint_len(b.len() as u64) + b.len(),
+                Rebuilt::Borrowed(b) => wire::varint_len(b.len() as u64) + b.len(),
+                Rebuilt::BareTag | Rebuilt::EntityDataPending => 0,
+            }
+        })
+        .sum()
+}
+
+fn encode(fields: &[(u32, Rebuilt<'_>)]) -> Result<Vec<u8>, JoinError> {
+    let mut out = Vec::with_capacity(encoded_len(fields));
     for (number, v) in fields {
         let value = match v {
             Rebuilt::Varint(x) => Value::Varint(*x),
             Rebuilt::Fixed64(x) => Value::Fixed64(*x),
             Rebuilt::Fixed32(x) => Value::Fixed32(*x),
             Rebuilt::Len(b) => Value::Len(b),
+            Rebuilt::Borrowed(b) => Value::Len(b),
             Rebuilt::BareTag => Value::BareTag,
             Rebuilt::EntityDataPending => {
                 return Err(JoinError::invalid(
@@ -644,7 +665,7 @@ fn entity_fields_of_tree(tree: &[(u32, Node<'_>)]) -> PacketEntities {
     pe
 }
 
-fn entity_fields_of_joined(fields: &[(u32, Rebuilt)]) -> PacketEntities {
+fn entity_fields_of_joined(fields: &[(u32, Rebuilt<'_>)]) -> PacketEntities {
     let mut pe = ENTITY_DEFAULTS;
     for (n, v) in fields {
         if let Rebuilt::Varint(x) = v {
