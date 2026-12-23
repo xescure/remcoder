@@ -271,6 +271,7 @@ impl IntBytes {
         self.largest = self.largest.max(value);
     }
 
+    #[inline]
     fn convert_to_varints(&mut self) {
         if self.layout == IntLayout::Varint {
             return;
@@ -302,46 +303,70 @@ impl IntBytes {
         &self.bytes
     }
 
+    #[inline]
     pub fn read_at(&self, at: usize) -> Option<(u64, usize)> {
-        match self.layout {
-            IntLayout::Varint => {
-                let rest = self.bytes.get(at..)?;
-                if let Some(&byte) = rest.first()
-                    && byte < 0x80
-                {
-                    return Some((u64::from(byte), at + 1));
-                }
-                let mut value = 0u64;
-                for (i, &byte) in rest.iter().enumerate() {
-                    let shift = u32::try_from(i * 7).ok()?;
-                    value |= u64::from(byte & 0x7f).checked_shl(shift)?;
-                    if byte < 0x80 {
-                        return Some((value, at + i + 1));
-                    }
-                }
-                None
-            }
-            IntLayout::Fixed(width) => {
-                let end = at.checked_add(width)?;
-                let value = self
-                    .bytes
-                    .get(at..end)?
-                    .iter()
-                    .rev()
-                    .fold(0, |value, &byte| value << 8 | u64::from(byte));
-                Some((value, end))
-            }
-        }
+        read_int(&self.bytes, self.layout, at)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
-        let mut at = 0;
-        std::iter::from_fn(move || {
-            let (value, next) = self.read_at(at)?;
-            at = next;
-            Some(value)
-        })
+    pub fn iter(&self) -> IntBytesIter<'_> {
+        IntBytesIter {
+            bytes: &self.bytes,
+            layout: self.layout,
+            at: 0,
+            left: self.count,
+        }
     }
+}
+
+pub struct IntBytesIter<'a> {
+    bytes: &'a [u8],
+    layout: IntLayout,
+    at: usize,
+    left: usize,
+}
+
+impl Iterator for IntBytesIter<'_> {
+    type Item = u64;
+
+    #[inline]
+    fn next(&mut self) -> Option<u64> {
+        let (value, next) = read_int(self.bytes, self.layout, self.at)?;
+        self.at = next;
+        self.left = self.left.saturating_sub(1);
+        Some(value)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+#[inline]
+fn read_int(bytes: &[u8], layout: IntLayout, at: usize) -> Option<(u64, usize)> {
+    match layout {
+        IntLayout::Varint => match bytes.get(at..)? {
+            [byte, ..] if *byte < 0x80 => Some((u64::from(*byte), at + 1)),
+            rest => read_long_varint(rest, at),
+        },
+        IntLayout::Fixed(width) => {
+            let end = at.checked_add(width)?;
+            let mut le = [0u8; 8];
+            le.get_mut(..width)?.copy_from_slice(bytes.get(at..end)?);
+            Some((u64::from_le_bytes(le), end))
+        }
+    }
+}
+
+fn read_long_varint(rest: &[u8], at: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    for (i, &byte) in rest.iter().enumerate() {
+        let shift = u32::try_from(i * 7).ok()?;
+        value |= u64::from(byte & 0x7f).checked_shl(shift)?;
+        if byte < 0x80 {
+            return Some((value, at + i + 1));
+        }
+    }
+    None
 }
 
 impl Extend<u64> for IntBytes {
@@ -860,19 +885,23 @@ impl<'a> ColumnReader<'a> {
         }
     }
 
+    #[inline]
     fn cursor(&mut self, key: ColumnKey) -> &mut Cursor<'a> {
         let at = match self.last_read {
             Some((last, at)) if last == key => at,
             _ => {
-                let source = self.source;
-                let cursors = &mut self.cursors;
-                let at = *self.cursor_by_key.entry(key).or_insert_with(|| {
-                    cursors.push(Cursor {
-                        view: source.view(key),
-                        at: 0,
-                    });
-                    (cursors.len() - 1) as u32
-                });
+                let at = match self.cursor_by_key.get(&key) {
+                    Some(&at) => at,
+                    None => {
+                        let at = self.cursors.len() as u32;
+                        self.cursors.push(Cursor {
+                            view: self.source.view(key),
+                            at: 0,
+                        });
+                        self.cursor_by_key.insert(key, at);
+                        at
+                    }
+                };
                 self.last_read = Some((key, at));
                 at
             }
@@ -880,6 +909,7 @@ impl<'a> ColumnReader<'a> {
         &mut self.cursors[at as usize]
     }
 
+    #[inline]
     pub fn int(&mut self, key: ColumnKey) -> Result<u64, JoinError> {
         let cursor = self.cursor(key);
         let (value, next) = match cursor.view.ok_or(JoinError::Exhausted(key))? {
