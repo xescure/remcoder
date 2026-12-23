@@ -1558,7 +1558,8 @@ impl Batch {
                 if lock().reader_gone {
                     return Ok(());
                 }
-                let flight = board.start(&look.name(&item.input.short_name()));
+                let name = look.name(&item.input.short_name());
+                let flight = board.start(&format!("{name:<0$}", look.name_width));
                 let result = work_on_one_file_failing_alone(item, &flight);
                 drop(flight);
                 let mut so_far = lock();
