@@ -1336,3 +1336,119 @@ fn a_frame_refused_by_a_codec_whose_state_it_changed_does_not_yield_an_archive_t
         restored.err()
     );
 }
+
+enum FrameOp {
+    Int(ColumnKey, u64),
+    Bytes(ColumnKey, Vec<u8>),
+    Ints(ColumnKey, Vec<u64>, IntLayout),
+    Append(Columns),
+}
+
+fn int_bytes_in(layout: IntLayout, values: &[u64]) -> IntBytes {
+    match layout {
+        IntLayout::Varint => values.iter().copied().collect(),
+        IntLayout::Fixed(width) => {
+            let bytes = values
+                .iter()
+                .flat_map(|v| v.to_le_bytes().into_iter().take(width))
+                .collect();
+            IntBytes::from_bytes(layout, bytes).unwrap()
+        }
+    }
+}
+
+fn random_frame(rng: &mut Xorshift, keys: &[ColumnKey]) -> Vec<FrameOp> {
+    let pick = |rng: &mut Xorshift| keys[rng.below(keys.len() as u64) as usize];
+    let as_bytes = |rng: &mut Xorshift, key: ColumnKey| {
+        let clash = rng.below(40) == 0;
+        (key.id % 2 == 1) != clash
+    };
+    (0..rng.below(12))
+        .map(|_| {
+            let key = pick(rng);
+            match (rng.below(4), as_bytes(rng, key)) {
+                (3, _) => {
+                    let mut more = Columns::default();
+                    for _ in 0..rng.below(3) + 1 {
+                        let key = pick(rng);
+                        let _ = match as_bytes(rng, key) {
+                            true => {
+                                let bytes = rng.bytes_below(9);
+                                more.push_bytes(key, &bytes)
+                            }
+                            false => more.push_int(key, rng.value()),
+                        };
+                    }
+                    FrameOp::Append(more)
+                }
+                (_, true) => FrameOp::Bytes(key, rng.bytes_below(9)),
+                (2, false) => {
+                    let width = [1, 2, 4, 8][rng.below(4) as usize];
+                    let layout = match rng.below(2) {
+                        0 => IntLayout::Varint,
+                        _ => IntLayout::Fixed(width),
+                    };
+                    let cap = match layout {
+                        IntLayout::Fixed(w) if w < 8 => (1u64 << (8 * w)) - 1,
+                        _ => u64::MAX,
+                    };
+                    let values = (0..rng.below(5) + 1)
+                        .map(|_| rng.value().min(cap))
+                        .collect();
+                    FrameOp::Ints(key, values, layout)
+                }
+                (_, false) => FrameOp::Int(key, rng.value()),
+            }
+        })
+        .collect()
+}
+
+fn write_frame(out: &mut dyn ColumnWriter, ops: &[FrameOp]) -> Result<(), SplitError> {
+    ops.iter().try_for_each(|op| match op {
+        FrameOp::Int(key, v) => out.push_int(*key, *v),
+        FrameOp::Bytes(key, b) => out.push_bytes(*key, b),
+        FrameOp::Ints(key, values, layout) => out.push_ints(*key, int_bytes_in(*layout, values)),
+        FrameOp::Append(more) => out.append_columns(Columns(more.0.clone())),
+    })
+}
+
+#[test]
+fn a_store_holds_exactly_the_frames_it_kept_whatever_the_refused_frames_wrote_before_refusing() {
+    let mut rng = Xorshift(0x5eed_0000_0000_c0de);
+    let mut runs_that_met_a_clash_at_commit = 0;
+    for _ in 0..400 {
+        let keys: Vec<ColumnKey> = (0..rng.below(6) + 1)
+            .map(|_| ColumnKey::new(Layer::ALL[rng.below(5) as usize], rng.below(16)))
+            .collect();
+        let mut store = ColumnStore::default();
+        let mut kept = Columns::default();
+        for _ in 0..rng.below(40) {
+            let ops = random_frame(&mut rng, &keys);
+            let mut with_frame = Columns(kept.0.clone());
+            let model = write_frame(&mut with_frame, &ops);
+            store.checkpoint();
+            let written = write_frame(&mut store, &ops);
+            let refused = rng.below(3) == 0;
+            match (written, refused) {
+                (Err(_), _) => {
+                    assert!(model.is_err());
+                    store.roll_back();
+                }
+                (Ok(()), true) => store.roll_back(),
+                (Ok(()), false) => match model {
+                    Ok(()) => {
+                        store.commit().unwrap();
+                        kept = with_frame;
+                    }
+                    Err(_) => {
+                        assert!(store.commit().is_err());
+                        runs_that_met_a_clash_at_commit += 1;
+                        break;
+                    }
+                },
+            }
+            assert_eq!(Columns::from(&store), kept);
+        }
+    }
+    assert!(runs_that_met_a_clash_at_commit > 0);
+}
