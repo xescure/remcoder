@@ -188,10 +188,29 @@ fn command_line_packs_unpacks_and_never_overwrites() {
     let ran = run(&["unpack", &path("bad.remc")]);
     assert_eq!(ran.code, DAMAGED_OR_NOT_AN_ARCHIVE, "{}", ran.stderr);
     assert!(!dir.join("bad").exists());
-    assert_eq!(
-        run(&["verify", &path("bad.remc")]).code,
-        DAMAGED_OR_NOT_AN_ARCHIVE
+    let damaged = run(&["verify", &path("bad.remc")]);
+    assert_eq!(damaged.code, DAMAGED_OR_NOT_AN_ARCHIVE);
+    let lines: Vec<&str> = damaged.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", damaged.stderr);
+    assert!(
+        lines[0].ends_with("error: the archive is damaged and cannot be restored"),
+        "{}",
+        damaged.stderr
     );
+    let damaged = run(&["verify", &path("bad.remc"), "--details"]);
+    assert_eq!(damaged.code, DAMAGED_OR_NOT_AN_ARCHIVE);
+    let cause = damaged
+        .stderr
+        .lines()
+        .find(|line| line.trim_start().starts_with("cause"))
+        .unwrap_or_default();
+    assert!(cause.contains("restoring "), "{}", damaged.stderr);
+    assert!(!cause.contains("ColumnKey"), "{}", damaged.stderr);
+    let parts: Vec<&str> = cause.split(": ").collect();
+    let mut said_once = parts.clone();
+    said_once.sort_unstable();
+    said_once.dedup();
+    assert_eq!(said_once.len(), parts.len(), "{cause}");
     assert_eq!(
         run(&["verify", &path("match.dem")]).code,
         DAMAGED_OR_NOT_AN_ARCHIVE

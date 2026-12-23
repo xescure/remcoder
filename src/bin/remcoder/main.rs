@@ -736,11 +736,37 @@ fn main() -> ExitCode {
 }
 
 fn error_text(error: &anyhow::Error) -> String {
-    let mut text = format!("{} {error:#}\n", error_label());
+    let mut text = format!("{} {}\n", error_label(), causes(error));
     if let Some(tip) = tip_for(error) {
         text.push_str(&tip_line(tip));
     }
     text
+}
+
+fn causes(error: &anyhow::Error) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for cause in error.chain().map(|cause| cause.to_string()) {
+        let said_already = kept
+            .last()
+            .is_some_and(|last| last.ends_with(&format!(": {cause}")));
+        if !said_already {
+            kept.push(cause);
+        }
+    }
+    kept.join(": ")
+}
+
+fn in_short(error: &anyhow::Error) -> Option<String> {
+    let unpack = error.downcast_ref::<UnpackError>()?;
+    Some(match unpack {
+        UnpackError::NotAnArchive
+        | UnpackError::Unknown(_)
+        | UnpackError::Newer { .. }
+        | UnpackError::NoCodec(_)
+        | UnpackError::OutOfMemory(_) => unpack.to_string(),
+        UnpackError::CutOff => String::from("the archive is cut off and cannot be restored"),
+        _ => String::from("the archive is damaged and cannot be restored"),
+    })
 }
 
 fn tip_for(error: &anyhow::Error) -> Option<&'static str> {
@@ -1614,9 +1640,12 @@ impl Batch {
 
     fn failed(&self, look: &Look, item: &Item, error: &anyhow::Error) -> Reported {
         let outcome = Outcome::of(error);
+        let all_of_it = causes(error);
+        let short = in_short(error);
         let to_standard_error = look.failed(
             &item.input.short_name(),
-            &format!("{error:#}"),
+            short.as_deref().unwrap_or(&all_of_it),
+            short.as_ref().map(|_| all_of_it.as_str()),
             tip_for(error),
         );
         let to_report = if self.json {
@@ -2104,6 +2133,7 @@ fn info_json(archive: &Input, info: &Info) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use remcoder::backend::BackendError;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("remcoder-{name}-{}", std::process::id()));
@@ -2243,6 +2273,30 @@ mod tests {
         assert!(prove_on_disk(&output, &as_packed, restoring_fails).is_err());
         assert!(prove_on_disk(&dir.join("missing"), &as_packed, Ok).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_column_is_named_in_words_and_said_once() {
+        let damaged = UnpackError::Columns(BackendError::Column {
+            key: ColumnKey::new(Layer::Entity, 7),
+            problem: "its compressed data is damaged",
+        });
+        let error = anyhow::Error::new(damaged).context("restoring a.dem.remc");
+        assert_eq!(
+            causes(&error),
+            "restoring a.dem.remc: the archive is damaged: entity column 7 is damaged: its \
+             compressed data is damaged"
+        );
+        assert_eq!(
+            in_short(&error).as_deref(),
+            Some("the archive is damaged and cannot be restored")
+        );
+        assert_eq!(Outcome::of(&error).code(), 3);
+        let not_ours = anyhow::Error::new(UnpackError::NotAnArchive).context("restoring a.dem");
+        assert_eq!(
+            in_short(&not_ours).as_deref(),
+            Some("not a remcoder archive")
+        );
     }
 
     #[test]

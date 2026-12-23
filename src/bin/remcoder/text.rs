@@ -379,12 +379,21 @@ impl Look {
         )
     }
 
-    pub fn failed(&self, name: &str, error: &str, tip: Option<&str>) -> String {
+    pub fn failed(
+        &self,
+        name: &str,
+        error: &str,
+        cause: Option<&str>,
+        tip: Option<&str>,
+    ) -> String {
         let mut text = format!(
             "{}  {} {error}\n",
             self.headline(self.symbols.failed, BAD, name),
             paint(BAD, "error:")
         );
+        if let Some(cause) = cause.filter(|_| self.details) {
+            text.push_str(&self.fact("cause", paint(QUIET, cause)));
+        }
         if let Some(tip) = tip {
             text.push_str(&tip_line(tip));
         }
