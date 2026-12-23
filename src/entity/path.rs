@@ -95,15 +95,41 @@ pub fn op_code(op: usize) -> Option<(u64, u32)> {
     OP_CODES_LSB_FIRST.get(op).copied()
 }
 
-const LONGEST_OP_CODE_BITS: u32 = 32;
+pub const LONGEST_OP_CODE_BITS: u32 = 32;
 
-pub fn read_op(mut bit: impl FnMut() -> Result<bool, WalkError>) -> Result<usize, WalkError> {
-    let (mut code, mut len) = (0u64, 0u32);
-    while len < LONGEST_OP_CODE_BITS {
-        code |= u64::from(bit()?) << len;
-        len += 1;
+const QUICK_OP_CODE_BITS: u32 = 8;
+const NOT_QUICK: u16 = u16::MAX;
+
+static QUICK_OP_AND_LEN_BY_NEXT_BITS: LazyLock<[u16; 1 << QUICK_OP_CODE_BITS]> =
+    LazyLock::new(|| {
+        let mut table = [NOT_QUICK; 1 << QUICK_OP_CODE_BITS];
+        for (op, &(code, len)) in OP_CODES_LSB_FIRST.iter().enumerate() {
+            if len == 0 || len > QUICK_OP_CODE_BITS {
+                continue;
+            }
+            for high in 0..1u64 << (QUICK_OP_CODE_BITS - len) {
+                table[(code | high << len) as usize] = (op as u16) | (len as u16) << 8;
+            }
+        }
+        table
+    });
+
+pub fn decode_op(next_bits: u64, available: u32) -> Result<(usize, u32), WalkError> {
+    let quick = QUICK_OP_AND_LEN_BY_NEXT_BITS[(next_bits & 0xff) as usize];
+    if quick != NOT_QUICK {
+        let len = u32::from(quick >> 8);
+        return match len <= available {
+            true => Ok((usize::from(quick & 0xff), len)),
+            false => Err(WalkError::Truncated),
+        };
+    }
+    for len in QUICK_OP_CODE_BITS + 1..=LONGEST_OP_CODE_BITS {
+        if len > available {
+            return Err(WalkError::Truncated);
+        }
+        let code = next_bits & ((1u64 << len) - 1);
         if let Some(op) = OP_CODES_LSB_FIRST.iter().position(|&c| c == (code, len)) {
-            return Ok(op);
+            return Ok((op, len));
         }
     }
     Err(WalkError::BadFieldOp)
@@ -143,24 +169,24 @@ fn pop(fp: &mut FieldPath, n: usize) -> Result<(), WalkError> {
     Ok(())
 }
 
-pub fn apply(
+pub fn apply<I: BitIo + ?Sized>(
     op: usize,
     fp: &mut FieldPath,
-    io: &mut dyn BitIo,
+    io: &mut I,
     site: Site,
 ) -> Result<(), WalkError> {
     let argument_site = |k: u16| site.with_part(site.part + k);
-    let fp_arg = |io: &mut dyn BitIo, k| io.ubitvarfp(argument_site(k)).map(i64::from);
-    let bitvar = |io: &mut dyn BitIo, k| io.ubitvar(argument_site(k)).map(i64::from);
-    let bits = |io: &mut dyn BitIo, k, n| io.bits(argument_site(k), n).map(|v| v as i64);
-    let varint32 = |io: &mut dyn BitIo, k| {
+    let fp_arg = |io: &mut I, k| io.ubitvarfp(argument_site(k)).map(i64::from);
+    let bitvar = |io: &mut I, k| io.ubitvar(argument_site(k)).map(i64::from);
+    let bits = |io: &mut I, k, n| io.bits(argument_site(k), n).map(|v| v as i64);
+    let varint32 = |io: &mut I, k| {
         io.uvarint(argument_site(k), 5).map(|n| {
             let n = n as u32;
             i64::from((n >> 1) as i32 ^ -((n & 1) as i32))
         })
     };
     let non_topographical_increments =
-        |fp: &mut FieldPath, io: &mut dyn BitIo, extra: i64| -> Result<(), WalkError> {
+        |fp: &mut FieldPath, io: &mut I, extra: i64| -> Result<(), WalkError> {
             for i in 0..=fp.last {
                 if io.bits(argument_site(0), 1)? == 1 {
                     let delta = varint32(io, 1)?;
@@ -318,6 +344,23 @@ mod tests {
                 0 => self.rng % 3,
                 _ => self.rng % 2,
             })
+        }
+    }
+
+    #[test]
+    fn every_op_code_decodes_whatever_follows_it_and_is_cut_short_without_its_last_bit() {
+        for op in 0..=FINISH {
+            let (code, len) = op_code(op).expect("code");
+            for follow in [0u64, u64::MAX, 0x5a5a_5a5a, 0xa5a5_a5a5] {
+                let next_bits = (code | follow << len) & 0xffff_ffff;
+                assert_eq!(decode_op(next_bits, 32), Ok((op, len)), "op {op}");
+                assert_eq!(decode_op(code, len), Ok((op, len)), "op {op}");
+                assert_eq!(
+                    decode_op(code & ((1 << (len - 1)) - 1), len - 1),
+                    Err(WalkError::Truncated),
+                    "op {op}"
+                );
+            }
         }
     }
 

@@ -1,6 +1,4 @@
-use crate::columns::{
-    ColumnKey, ColumnReader, ColumnWriter, Columns, JoinError, Layer, SplitError,
-};
+use crate::columns::{ColumnKey, ColumnReader, ColumnWriter, JoinError, Layer, SplitError};
 use crate::entity::Entities;
 use crate::messages::{MessageCodec, RawEntityData};
 
@@ -10,7 +8,7 @@ pub trait FrameCodec {
         frame_kind: u32,
         tick: u32,
         decompressed_body: &[u8],
-        empty_frame_columns: &mut Columns,
+        empty_frame_columns: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError>;
 
     fn join(
@@ -48,7 +46,7 @@ impl FrameCodec for RawCodec {
         _command: u32,
         _tick: u32,
         body: &[u8],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         out.push_int(column::LENGTHS, body.len() as u64)?;
         out.push_bytes(column::BODIES, body)
@@ -119,6 +117,7 @@ pub fn codec_for(level: Level) -> Option<Box<dyn FrameCodec>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::Columns;
 
     #[test]
     fn raw_codec_gives_bodies_back_in_order() {

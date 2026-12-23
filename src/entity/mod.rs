@@ -46,7 +46,7 @@ pub trait EntityCodec {
         fields: &PacketEntities,
         entity_data: &[u8],
         serialized_entities: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError>;
     fn join(
         &mut self,
@@ -183,8 +183,10 @@ fn bit_length_varints(lengths: &[u32]) -> Vec<u8> {
 
 type PendingSeriesRow = (ColumnKey, Kind, SeriesKey, u64);
 
+type PendingValue = (ColumnKey, u64);
+
 struct ColumnSink<'a> {
-    arrival_order_columns: &'a mut Columns,
+    pending_values: &'a mut Vec<PendingValue>,
     pending_series_rows: &'a mut Vec<PendingSeriesRow>,
 }
 
@@ -197,10 +199,10 @@ impl Sink for ColumnSink<'_> {
                     .push((key, Kind::of(&site), (site.ent, site.slot), value));
                 Ok(())
             }
-            false => self
-                .arrival_order_columns
-                .push_int(key, value)
-                .map_err(|e| WalkError::Write(e.to_string())),
+            false => {
+                self.pending_values.push((key, value));
+                Ok(())
+            }
         }
     }
 }
@@ -210,6 +212,8 @@ enum Grouping<'a> {
     SplitCheckInWalkOrder {
         rows: &'a [PendingSeriesRow],
         next: usize,
+        values: &'a [PendingValue],
+        next_value: usize,
     },
 }
 
@@ -223,11 +227,23 @@ impl Source for ColumnSource<'_, '_> {
         let key = column_key(site);
         let series = (site.ent, site.slot);
         match (&mut self.grouping, site.stored_per_series) {
-            (_, false) => self.cols.int(key).map_err(WalkError::Read),
+            (Grouping::JoinSideRegrouped(_), false) => self.cols.int(key).map_err(WalkError::Read),
+            (
+                Grouping::SplitCheckInWalkOrder {
+                    values, next_value, ..
+                },
+                false,
+            ) => match values.get(*next_value) {
+                Some(&(k, value)) if k == key => {
+                    *next_value += 1;
+                    Ok(value)
+                }
+                _ => Err(WalkError::Read(JoinError::Exhausted(key))),
+            },
             (Grouping::JoinSideRegrouped(grouped), true) => {
                 grouped.take(self.cols, key, Kind::of(&site), series)
             }
-            (Grouping::SplitCheckInWalkOrder { rows, next }, true) => match rows.get(*next) {
+            (Grouping::SplitCheckInWalkOrder { rows, next, .. }, true) => match rows.get(*next) {
                 Some(&(k, _, s, value)) if k == key && s == series => {
                     *next += 1;
                     Ok(value)
@@ -275,8 +291,13 @@ impl Side {
         };
         let mut join = Join::new(source);
         walk_packet_entities(&mut join, &mut self.walk, schema, fields)?;
-        if let Grouping::SplitCheckInWalkOrder { rows, next } = &join.source.inner.grouping
-            && *next != rows.len()
+        if let Grouping::SplitCheckInWalkOrder {
+            rows,
+            next,
+            values,
+            next_value,
+        } = &join.source.inner.grouping
+            && (*next != rows.len() || *next_value != values.len())
         {
             return Err(WalkError::TokenOutOfRange);
         }
@@ -310,6 +331,8 @@ pub struct Entities {
     poisoned_until_full_update: bool,
     split_side_stash: Stash,
     join_side_grouped: Grouped,
+    reused_split_rows: Vec<PendingSeriesRow>,
+    reused_split_values: Vec<PendingValue>,
 }
 
 fn schema<'a>(
@@ -346,13 +369,17 @@ impl Entities {
     fn accept(
         &mut self,
         scratch: Columns,
-        rows: Vec<PendingSeriesRow>,
-        out: &mut Columns,
+        values: &[PendingValue],
+        rows: &[PendingSeriesRow],
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
-        for (key, kind, series, value) in rows {
+        for &(key, kind, series, value) in rows {
             self.split_side_stash.push(key, kind, series, value);
         }
-        out.append(scratch)
+        values
+            .iter()
+            .try_for_each(|&(key, value)| out.push_int(key, value))?;
+        out.append_columns(scratch)
     }
 
     pub fn column_name(&self, id: u64) -> String {
@@ -395,7 +422,7 @@ impl Entities {
         fields: &PacketEntities,
         data: &[u8],
         serialized_entities: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), Refusal> {
         self.clear_poison_on_full_update(fields);
         if self.poisoned_until_full_update {
@@ -414,11 +441,14 @@ impl Entities {
             return Err(Refusal::NoSchema);
         };
         let mut scratch = Columns::default();
-        let mut rows = Vec::new();
+        let mut rows = std::mem::take(&mut self.reused_split_rows);
+        rows.clear();
+        let mut values = std::mem::take(&mut self.reused_split_values);
+        values.clear();
         let sink = Predict {
             model: &mut self.state.model,
             inner: ColumnSink {
-                arrival_order_columns: &mut scratch,
+                pending_values: &mut values,
                 pending_series_rows: &mut rows,
             },
         };
@@ -453,24 +483,29 @@ impl Entities {
         let pending = Grouping::SplitCheckInWalkOrder {
             rows: &rows,
             next: 0,
+            values: &values,
+            next_value: 0,
         };
         let rebuilt =
             self.split_side_mirror_of_join_state
                 .rebuild(&schema, fields, &mut reader, pending);
         let complete = reader.finish().map_err(WalkError::Read);
-        match (rebuilt, complete) {
+        let decided = match (rebuilt, complete) {
             (Ok(joined), Ok(()))
                 if joined.entity_data == data
                     && joined.serialized_entities.as_deref() == serialized_entities =>
             {
-                self.accept(scratch, rows, out)
+                self.accept(scratch, &values, &rows, out)
                     .map_err(|e| Refusal::Walk(WalkError::Write(e.to_string())))
             }
             (rebuilt, complete) => {
                 self.split_side_mirror_of_join_state.clone_from(&self.state);
                 Err(Refusal::Mismatch(rebuilt.err().or(complete.err())))
             }
-        }
+        };
+        self.reused_split_rows = rows;
+        self.reused_split_values = values;
+        decided
     }
 }
 
@@ -531,7 +566,7 @@ impl EntityCodec for Entities {
         fields: &PacketEntities,
         data: &[u8],
         serialized_entities: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         Ok(self.split_message(fields, data, serialized_entities, out)?)
     }

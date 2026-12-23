@@ -1,4 +1,4 @@
-use crate::columns::{ColumnReader, Columns, JoinError, Layer, SplitError};
+use crate::columns::{ColumnReader, ColumnWriter, Columns, JoinError, Layer, SplitError};
 use crate::varint;
 
 const BLOCK_SIZE: usize = 1 << 16;
@@ -195,7 +195,7 @@ pub struct Side {
 }
 
 impl Side {
-    pub fn write(&self, columns: &mut Columns) -> Result<(), SplitError> {
+    pub fn write(&self, columns: &mut dyn ColumnWriter) -> Result<(), SplitError> {
         columns.push_bytes(column::PREAMBLES, &self.preamble)?;
         columns.push_bytes(column::TAGS, &self.tags)?;
         columns.push_bytes(column::OFFSETS, &self.offsets)

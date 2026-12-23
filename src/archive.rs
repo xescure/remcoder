@@ -11,7 +11,7 @@ use thiserror::Error;
 
 use crate::backend::{self, BackendError, ColumnSize, Encoder, Method};
 use crate::codec::{self, CodecFactory, FrameCodec, Level, RawCodec};
-use crate::columns::{ColumnKey, ColumnReader, ColumnStore, Columns, JoinError, Layer, SplitError};
+use crate::columns::{ColumnKey, ColumnReader, ColumnStore, JoinError, Layer, SplitError};
 use crate::container::{self, Command};
 use crate::format::{self, CONTAINER_VERSION, Codec, KnownCodec, Stage, Tag};
 use crate::snappy::{self, Storage, Unwrapped};
@@ -275,15 +275,6 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn write_into(
-    store: &mut ColumnStore,
-    write: impl FnOnce(&mut Columns) -> Result<(), SplitError>,
-) -> Result<(), SplitError> {
-    let mut written = Columns::default();
-    write(&mut written)?;
-    store.append(written)
-}
-
 fn split(
     file: &[u8],
     level: Level,
@@ -326,7 +317,7 @@ fn split(
                 }
                 Some(Unwrapped::SideInfo(raw, side)) => {
                     counts.snappy_side_info += 1;
-                    write_into(&mut columns, |out| side.write(out))?;
+                    side.write(&mut columns)?;
                     Cow::Owned(raw)
                 }
                 Some(Unwrapped::KeptRaw(body)) => {
@@ -338,22 +329,23 @@ fn split(
             };
             let (kind, tick) = (frame.command.kind(), frame.tick);
             if level == Level::Raw {
-                write_into(&mut columns, |out| RawCodec.split(kind, tick, &body, out))?;
+                RawCodec.split(kind, tick, &body, &mut columns)?;
                 continue;
             }
-            let mut columns_kept_if_split = Columns::default();
-            match codec.split(kind, tick, &body, &mut columns_kept_if_split) {
+            columns.checkpoint();
+            match codec.split(kind, tick, &body, &mut columns) {
                 Ok(()) => {
+                    columns.commit()?;
                     columns.push_int(container::column::FALLBACK, SPLIT_BY_CODEC)?;
-                    columns.append(columns_kept_if_split)?;
                 }
                 Err(refusal) => {
+                    columns.roll_back();
                     counts.codec_fallbacks += 1;
                     counts
                         .first_fallback
                         .get_or_insert_with(|| refusal.to_string());
                     columns.push_int(container::column::FALLBACK, STORED_RAW)?;
-                    write_into(&mut columns, |out| RawCodec.split(kind, tick, &body, out))?;
+                    RawCodec.split(kind, tick, &body, &mut columns)?;
                 }
             }
         }
@@ -860,7 +852,7 @@ mod tests {
     use std::ops::Range;
 
     use super::*;
-    use crate::columns::{Column, ColumnWriter};
+    use crate::columns::{Column, ColumnWriter, Columns};
 
     const fn copy_tag_with_one_byte_offset(len_4_to_11: u8) -> u8 {
         (len_4_to_11 - 4) << 2 | 1
@@ -1435,7 +1427,7 @@ mod tests {
             _command: u32,
             _tick: u32,
             body: &[u8],
-            out: &mut Columns,
+            out: &mut dyn ColumnWriter,
         ) -> Result<(), SplitError> {
             out.push_int(WORD_LENGTHS, body.len() as u64)?;
             if body.starts_with(b"!") {
@@ -1468,7 +1460,7 @@ mod tests {
             command: u32,
             tick: u32,
             body: &[u8],
-            out: &mut Columns,
+            out: &mut dyn ColumnWriter,
         ) -> Result<(), SplitError> {
             ReversingThatRefusesBang.split(command, tick, body, out)
         }
@@ -1492,7 +1484,7 @@ mod tests {
             _command: u32,
             _tick: u32,
             body: &[u8],
-            out: &mut Columns,
+            out: &mut dyn ColumnWriter,
         ) -> Result<(), SplitError> {
             out.push_bytes(container::column::COMMANDS, body)
         }
@@ -1519,7 +1511,7 @@ mod tests {
             _command: u32,
             _tick: u32,
             body: &[u8],
-            out: &mut Columns,
+            out: &mut dyn ColumnWriter,
         ) -> Result<(), SplitError> {
             self.kept.extend_from_slice(body);
             out.push_int(WORD_LENGTHS, body.len() as u64)
