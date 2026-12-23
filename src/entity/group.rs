@@ -1,4 +1,3 @@
-use lzma_rust2::{LzmaOptions, LzmaWriter};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -223,7 +222,7 @@ impl Finished {
     fn of(column: GroupedColumn) -> Result<Self, SplitError> {
         let corrupt = || SplitError::unsupported(Layer::Entity, "stashed row does not decode");
         let predictor = match column.kind.predicts() {
-            true => predictor_with_smallest_lzma_sample(&column).ok_or_else(corrupt)?,
+            true => predictor_with_smallest_compressed_sample(&column).ok_or_else(corrupt)?,
             false => 0,
         };
         let mut residuals = IntBytes::default();
@@ -240,6 +239,7 @@ impl Finished {
 
 const PREDICTOR_SAMPLE_ROWS: usize = 2 << 20;
 const PREDICTOR_SAMPLE_WINDOWS_SPREAD_OVER_COLUMN: usize = 64;
+const PREDICTOR_TRIAL_ZSTD_LEVEL: i32 = 6;
 
 fn narrowest_fixed_width(largest: u64) -> usize {
     match largest {
@@ -250,15 +250,15 @@ fn narrowest_fixed_width(largest: u64) -> usize {
     }
 }
 
-fn predictor_with_smallest_lzma_sample(column: &GroupedColumn) -> Option<usize> {
+fn predictor_with_smallest_compressed_sample(column: &GroupedColumn) -> Option<usize> {
     let costs = (0..SERIES_PREDICTORS)
         .into_par_iter()
-        .map(|predictor| lzma_sample_cost(column, predictor))
+        .map(|predictor| compressed_sample_cost(column, predictor))
         .collect::<Option<Vec<usize>>>()?;
     (0..SERIES_PREDICTORS).min_by_key(|&i| (costs[i], i))
 }
 
-fn lzma_sample_cost(column: &GroupedColumn, predictor: usize) -> Option<usize> {
+fn compressed_sample_cost(column: &GroupedColumn, predictor: usize) -> Option<usize> {
     let rows = column.rows();
     let windows = PREDICTOR_SAMPLE_WINDOWS_SPREAD_OVER_COLUMN;
     let window = (PREDICTOR_SAMPLE_ROWS / windows).max(1);
@@ -281,16 +281,10 @@ fn lzma_sample_cost(column: &GroupedColumn, predictor: usize) -> Option<usize> {
         .iter()
         .flat_map(|r| r.to_le_bytes().into_iter().take(width))
         .collect();
-    Some(compressed_len(&leb)?.min(compressed_len(&fixed)?))
-}
-
-fn compressed_len(raw: &[u8]) -> Option<usize> {
-    use std::io::Write;
-    let mut options = LzmaOptions::with_preset(1);
-    options.dict_size = (raw.len() as u32).clamp(4096, 8 << 20);
-    let mut writer = LzmaWriter::new_no_header(Vec::new(), &options, false).ok()?;
-    writer.write_all(raw).ok()?;
-    writer.finish().ok().map(|out| out.len())
+    let mut compressor = zstd::bulk::Compressor::new(PREDICTOR_TRIAL_ZSTD_LEVEL).ok()?;
+    let leb = compressor.compress(&leb).ok()?.len();
+    let fixed = compressor.compress(&fixed).ok()?.len();
+    Some(leb.min(fixed))
 }
 
 #[derive(Clone, Copy)]
