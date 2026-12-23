@@ -8,7 +8,8 @@ use remcoder::columns::{
     Layer, SplitError,
 };
 use remcoder::container::{self, Command};
-use remcoder::entity::Entities;
+use remcoder::entity::bits::{BitIo, BitWriter, Sink, Site, Split};
+use remcoder::entity::{Entities, WalkError};
 use remcoder::messages::keys::Kind;
 use remcoder::messages::wire::{Field, Value, put_field};
 use remcoder::messages::{MessageCodec, RawEntityData, bits, describe};
@@ -1451,4 +1452,75 @@ fn a_store_holds_exactly_the_frames_it_kept_whatever_the_refused_frames_wrote_be
         }
     }
     assert!(runs_that_met_a_clash_at_commit > 0);
+}
+
+struct KeepsNothing;
+
+impl Sink for KeepsNothing {
+    fn put(&mut self, _site: Site, _value: u64) -> Result<(), WalkError> {
+        Ok(())
+    }
+}
+
+fn low_bits(value: u64, n: u32) -> u64 {
+    value.checked_shl(64 - n).map_or(0, |v| v >> (64 - n))
+}
+
+fn packed_one_bit_at_a_time(fields: &[(u64, u32)]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut len = 0usize;
+    for &(value, n) in fields {
+        for i in 0..n {
+            if len % 8 == 0 {
+                bytes.push(0);
+            }
+            let bit = (value >> i) & 1;
+            *bytes.last_mut().unwrap() |= (bit as u8) << (len % 8);
+            len += 1;
+        }
+    }
+    bytes
+}
+
+#[test]
+fn entity_bits_of_every_width_at_every_offset_up_to_the_last_byte_are_written_and_read_back_as_one_bit_at_a_time()
+ {
+    const EDGE_WIDTHS: [u32; 15] = [0, 1, 2, 7, 8, 9, 31, 32, 33, 55, 56, 57, 63, 64, 64];
+    let site = Site::new(9, 0);
+    let mut rng = Xorshift(0x5eed_0000_0000_b175);
+    for _ in 0..3000 {
+        let mut fields: Vec<(u64, u32)> = (0..rng.below(24))
+            .map(|_| {
+                let n = match rng.below(2) {
+                    0 => EDGE_WIDTHS[rng.below(EDGE_WIDTHS.len() as u64) as usize],
+                    _ => rng.below(65) as u32,
+                };
+                (rng.next(), n)
+            })
+            .collect();
+        let bits: u32 = fields.iter().map(|&(_, n)| n).sum();
+        fields.push((0, (8 - bits % 8) % 8));
+
+        let mut writer = BitWriter::default();
+        fields.iter().for_each(|&(value, n)| writer.push(value, n));
+        assert_eq!(writer.bit_len(), (bits as usize).div_ceil(8) * 8);
+        let written = writer.into_bytes().unwrap();
+        assert_eq!(written, packed_one_bit_at_a_time(&fields));
+
+        let mut reader = Split::new(&written, KeepsNothing);
+        for &(value, n) in &fields {
+            assert_eq!(reader.bits(site, n), Ok(low_bits(value, n)));
+        }
+        assert_eq!(reader.bits(site, 0), Ok(0));
+        assert_eq!(reader.bits(site, 1), Err(WalkError::Truncated));
+        assert_eq!(reader.position(), written.len() * 8);
+    }
+    let mut unpadded = BitWriter::default();
+    unpadded.push(u64::MAX, 63);
+    assert_eq!(unpadded.into_bytes(), Err(WalkError::PartialByte));
+    let mut reader = Split::new(&[0xff; 9], KeepsNothing);
+    assert_eq!(reader.bits(site, 65), Err(WalkError::Truncated));
+    assert_eq!(reader.bits(site, 7), Ok(0x7f));
+    assert_eq!(reader.bits(site, 64), Ok(u64::MAX));
+    assert_eq!(reader.bits(site, 2), Err(WalkError::Truncated));
 }
