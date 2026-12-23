@@ -899,7 +899,7 @@ fn a_folder_packed_several_at_once_gives_the_archives_and_counts_of_one_at_a_tim
             "{}",
             ran.stderr
         );
-        let mut reports: Vec<[String; 3]> = json_lines(&ran.stdout)
+        let mut reports: Vec<[String; 3]> = json_lines_by_input(&ran.stdout)
             .iter()
             .map(|line| ["input", "archive_bytes", "sha256"].map(|key| line[key].to_string()))
             .collect();
@@ -925,7 +925,7 @@ fn a_folder_packed_several_at_once_gives_the_archives_and_counts_of_one_at_a_tim
     arguments.extend(["--out-dir", &failing, "--jobs", "3", "--json"]);
     let ran = run(&arguments);
     assert_eq!(ran.code, FAILED, "{}", ran.stderr);
-    let lines = json_lines(&ran.stdout);
+    let lines = json_lines_by_input(&ran.stdout);
     assert_eq!(lines.len(), files.len(), "{}", ran.stdout);
     assert_eq!(
         lines.iter().filter(|line| line["ok"] == true).count(),
@@ -949,11 +949,13 @@ fn a_folder_packed_several_at_once_gives_the_archives_and_counts_of_one_at_a_tim
     fs::remove_dir_all(&dir).unwrap();
 }
 
-fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
-    stdout
+fn json_lines_by_input(stdout: &str) -> Vec<serde_json::Value> {
+    let mut lines: Vec<serde_json::Value> = stdout
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+        .collect();
+    lines.sort_by_key(|line| line["input"].to_string());
+    lines
 }
 
 #[test]
@@ -1009,7 +1011,7 @@ fn a_folder_stands_for_the_replays_or_archives_directly_in_it() {
     assert!(again.stdout.contains(&skipped), "{}", again.stdout);
     let as_json = run(&["pack", &path("replays"), "--json"]);
     assert_eq!(as_json.code, 0, "{}", as_json.stderr);
-    let lines = json_lines(&as_json.stdout);
+    let lines = json_lines_by_input(&as_json.stdout);
     assert_eq!(lines.len(), 2, "{}", as_json.stdout);
     for (line, name) in lines.iter().zip(["a.dem", "b.dem"]) {
         assert_eq!(line["input"], path(&format!("replays/{name}")));
@@ -1045,7 +1047,7 @@ fn a_folder_stands_for_the_replays_or_archives_directly_in_it() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(ran.stdout.contains("2 restore exactly"), "{}", ran.stdout);
     let ran = run(&["info", &path("replays"), "--json"]);
-    assert_eq!(json_lines(&ran.stdout).len(), 2, "{}", ran.stdout);
+    assert_eq!(json_lines_by_input(&ran.stdout).len(), 2, "{}", ran.stdout);
 
     fs::remove_file(path("replays/b.dem.remc")).unwrap();
     let bare = run(&[&path("replays")]);
@@ -1309,7 +1311,7 @@ fn the_game_folder_flag_finds_the_replays_folder_through_steam() {
         let ran = run_at_home(&home, &[command, "--game-folder", "--json"]);
         assert_eq!(ran.code, 0, "{command}: {}", ran.stderr);
         assert_eq!(
-            json_lines(&ran.stdout).len(),
+            json_lines_by_input(&ran.stdout).len(),
             1,
             "{command}: {}",
             ran.stdout
