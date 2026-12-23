@@ -460,6 +460,8 @@ dependencies = [
 name = "remcoder"
 version = "0.0.1"
 dependencies = [
+ "anstream",
+ "anstyle",
  "anyhow",
  "clap",
  "clap_complete",
