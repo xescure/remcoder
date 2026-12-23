@@ -9,9 +9,7 @@ pub mod wire;
 use std::collections::BTreeMap;
 
 use crate::codec::FrameCodec;
-use crate::columns::{
-    ColumnKey, ColumnReader, ColumnWriter, Columns, JoinError, Layer, SplitError,
-};
+use crate::columns::{ColumnKey, ColumnReader, ColumnWriter, JoinError, Layer, SplitError};
 use crate::entity::{EntityCodec, Joined, ObserveError, PacketEntities};
 use keys::{Kind, Path, Top};
 use wire::{Field, Value, WireError};
@@ -143,6 +141,7 @@ pub struct MessageCodec<E: EntityCodec> {
     report: Report,
     first_observe_error: Option<ObserveError>,
     frame_tick: u32,
+    entity_form_being_joined: Option<u64>,
     user_commands: usercmd::State,
     string_tables: stringtable::TablesInCreationOrder,
 }
@@ -159,6 +158,7 @@ impl<E: EntityCodec> MessageCodec<E> {
             report: Report::default(),
             first_observe_error: None,
             frame_tick: 0,
+            entity_form_being_joined: None,
             user_commands: usercmd::State::default(),
             string_tables: stringtable::TablesInCreationOrder::default(),
         }
@@ -200,31 +200,33 @@ impl<E: EntityCodec> MessageCodec<E> {
         scope: Scope,
         depth: usize,
     ) -> Result<Vec<(u32, Node<'a>)>, WireError> {
-        let fields = wire::read_message(b)?;
-        Ok(fields
-            .into_iter()
-            .map(|Field { number, value }| {
-                let node = match value {
-                    Value::Len(s) => match (self.special(schema, number), child(schema, number)) {
-                        (Some(Special::PacketData), _) => Node::PacketData(s),
-                        (Some(Special::EntityData), _) => Node::EntityData(s),
-                        (Some(Special::SoundParams), _) => Node::SoundParams(s),
-                        (None, Some(c)) if depth < MAX_NESTING_DEPTH => {
-                            match self.tree(s, Some(c), scope, depth + 1) {
-                                Ok(t) => Node::Message(t),
-                                Err(e) => {
-                                    self.report.count(scope, Fallback::FieldAsBytes(e), s.len());
-                                    Node::BytesNotMessage(s)
-                                }
-                            }
+        let mut nodes = Vec::new();
+        let mut pos = 0;
+        while pos < b.len() {
+            let Field { number, value } = wire::read_field(b, &mut pos)?;
+            nodes.push((number, Node::Scalar(value)));
+        }
+        for (number, node) in &mut nodes {
+            let Node::Scalar(Value::Len(s)) = *node else {
+                continue;
+            };
+            *node = match (self.special(schema, *number), child(schema, *number)) {
+                (Some(Special::PacketData), _) => Node::PacketData(s),
+                (Some(Special::EntityData), _) => Node::EntityData(s),
+                (Some(Special::SoundParams), _) => Node::SoundParams(s),
+                (None, Some(c)) if depth < MAX_NESTING_DEPTH => {
+                    match self.tree(s, Some(c), scope, depth + 1) {
+                        Ok(t) => Node::Message(t),
+                        Err(e) => {
+                            self.report.count(scope, Fallback::FieldAsBytes(e), s.len());
+                            Node::BytesNotMessage(s)
                         }
-                        (None, _) => Node::Bytes(s),
-                    },
-                    v => Node::Scalar(v),
-                };
-                (number, node)
-            })
-            .collect())
+                    }
+                }
+                (None, _) => Node::Bytes(s),
+            };
+        }
+        Ok(nodes)
     }
 
     fn emit(
@@ -233,7 +235,7 @@ impl<E: EntityCodec> MessageCodec<E> {
         top: Top,
         path: Path,
         handed: bool,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         let tags = keys::key(Kind::Tag, top, path);
         for (number, node) in tree {
@@ -278,7 +280,7 @@ impl<E: EntityCodec> MessageCodec<E> {
     fn split_entities(
         &mut self,
         tree: &[(u32, Node<'_>)],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<EntityForm, SplitError> {
         let bytes_of_field = |field: u32| -> Vec<&[u8]> {
             tree.iter()
@@ -298,7 +300,8 @@ impl<E: EntityCodec> MessageCodec<E> {
                     .split(&fields, data, serialized.first().copied(), out)
                 {
                     Ok(()) => EntityForm::Handed,
-                    Err(_) => {
+                    Err(e @ SplitError::KindMismatch { .. }) => return Err(e),
+                    Err(SplitError::Unsupported { .. }) => {
                         self.report.count(
                             Scope::Message(PACKET_ENTITIES),
                             Fallback::EntityRefused,
@@ -314,7 +317,7 @@ impl<E: EntityCodec> MessageCodec<E> {
         Ok(form)
     }
 
-    fn split_packet(&mut self, data: &[u8], out: &mut Columns) -> Result<(), SplitError> {
+    fn split_packet(&mut self, data: &[u8], out: &mut dyn ColumnWriter) -> Result<(), SplitError> {
         let top = Top::Packet;
         let root = Path::ROOT;
         match bits::parse(data) {
@@ -342,7 +345,7 @@ impl<E: EntityCodec> MessageCodec<E> {
         &mut self,
         kind: u32,
         payload: &[u8],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         let top = Top::Message(kind);
         let root = Path::ROOT;
@@ -406,14 +409,14 @@ impl<E: EntityCodec> MessageCodec<E> {
         }
     }
 
-    fn join_fields(
+    fn join_fields<'a>(
         &mut self,
-        cols: &mut ColumnReader<'_>,
+        cols: &mut ColumnReader<'a>,
         top: Top,
         path: Path,
         schema: Option<u16>,
         depth: usize,
-    ) -> Result<Vec<(u32, Rebuilt)>, JoinError> {
+    ) -> Result<Vec<(u32, Rebuilt<'a>)>, JoinError> {
         let tags = keys::key(Kind::Tag, top, path);
         let mut fields = Vec::new();
         loop {
@@ -443,7 +446,9 @@ impl<E: EntityCodec> MessageCodec<E> {
                         Rebuilt::Len(sound::join_packed_params(cols, top, at)?)
                     }
                     (false, Some(Special::EntityData), _)
-                        if top == Top::Message(PACKET_ENTITIES) && path == Path::ROOT =>
+                        if top == Top::Message(PACKET_ENTITIES)
+                            && path == Path::ROOT
+                            && self.entity_form_being_joined == Some(ENTITY_HANDED) =>
                     {
                         Rebuilt::EntityDataPending
                     }
@@ -455,7 +460,7 @@ impl<E: EntityCodec> MessageCodec<E> {
                         let n = cols.int(keys::key(Kind::Len, top, at))?;
                         let n = usize::try_from(n)
                             .map_err(|_| JoinError::invalid(Layer::Message, "length"))?;
-                        Rebuilt::Len(cols.bytes(keys::key(Kind::Bytes, top, at), n)?.to_vec())
+                        Rebuilt::Borrowed(cols.bytes(keys::key(Kind::Bytes, top, at), n)?)
                     }
                 },
                 _ => return Err(JoinError::invalid(Layer::Message, "wire type")),
@@ -486,13 +491,15 @@ impl<E: EntityCodec> MessageCodec<E> {
         }
     }
 
-    fn join_entities(
+    fn join_entities<'a>(
         &mut self,
-        mut fields: Vec<(u32, Rebuilt)>,
-        cols: &mut ColumnReader<'_>,
+        mut fields: Vec<(u32, Rebuilt<'a>)>,
+        cols: &mut ColumnReader<'a>,
     ) -> Result<Vec<u8>, JoinError> {
-        let top = Top::Message(PACKET_ENTITIES);
-        let form = cols.int(entity_form_key())?;
+        let form = self
+            .entity_form_being_joined
+            .take()
+            .ok_or_else(|| JoinError::invalid(Layer::Message, "entity flag"))?;
         let mut from_entity = match form {
             ENTITY_HANDED => {
                 let joined = self.entity.join(&entity_fields_of_joined(&fields), cols)?;
@@ -503,15 +510,9 @@ impl<E: EntityCodec> MessageCodec<E> {
         };
         for (n, v) in fields.iter_mut() {
             if let Rebuilt::EntityDataPending = v {
-                let taken = match (form, *n) {
-                    (ENTITY_HANDED, ENTITY_DATA_FIELD) => from_entity.0.take(),
-                    (ENTITY_HANDED, _) => from_entity.1.take(),
-                    _ => {
-                        let at = Path::ROOT.field(*n);
-                        let len = usize::try_from(cols.int(keys::key(Kind::Len, top, at))?)
-                            .map_err(|_| JoinError::invalid(Layer::Message, "entity length"))?;
-                        Some(cols.bytes(keys::key(Kind::Bytes, top, at), len)?.to_vec())
-                    }
+                let taken = match *n {
+                    ENTITY_DATA_FIELD => from_entity.0.take(),
+                    _ => from_entity.1.take(),
                 };
                 *v = Rebuilt::Len(taken.ok_or(JoinError::invalid(
                     Layer::Message,
@@ -541,6 +542,10 @@ impl<E: EntityCodec> MessageCodec<E> {
         let payload = match cols.int(keys::key(Kind::Form, top, Path::ROOT))? {
             SPLIT_FORM => {
                 let message_schema = lookup(schema::MESSAGE_SCHEMAS, kind);
+                self.entity_form_being_joined = match kind {
+                    PACKET_ENTITIES => Some(cols.int(entity_form_key())?),
+                    _ => None,
+                };
                 let fields = self.join_fields(cols, top, Path::ROOT, message_schema, 0)?;
                 match kind {
                     PACKET_ENTITIES => self.join_entities(fields, cols)?,
@@ -560,11 +565,11 @@ impl<E: EntityCodec> MessageCodec<E> {
     }
 }
 
-fn push_fixed32(out: &mut Columns, key: ColumnKey, v: u32) -> Result<(), SplitError> {
+fn push_fixed32(out: &mut dyn ColumnWriter, key: ColumnKey, v: u32) -> Result<(), SplitError> {
     out.push_int(key, u64::from(v))
 }
 
-fn push_fixed64(out: &mut Columns, key: ColumnKey, v: u64) -> Result<(), SplitError> {
+fn push_fixed64(out: &mut dyn ColumnWriter, key: ColumnKey, v: u64) -> Result<(), SplitError> {
     out.push_int(key, v)
 }
 
@@ -585,23 +590,42 @@ fn raw(cols: &mut ColumnReader<'_>, top: Top) -> Result<Vec<u8>, JoinError> {
         .to_vec())
 }
 
-enum Rebuilt {
+enum Rebuilt<'a> {
     Varint(u64),
     Fixed64(u64),
     Fixed32(u32),
     Len(Vec<u8>),
+    Borrowed(&'a [u8]),
     BareTag,
     EntityDataPending,
 }
 
-fn encode(fields: &[(u32, Rebuilt)]) -> Result<Vec<u8>, JoinError> {
-    let mut out = Vec::new();
+fn encoded_len(fields: &[(u32, Rebuilt<'_>)]) -> usize {
+    fields
+        .iter()
+        .map(|(number, v)| {
+            let tag = wire::varint_len(u64::from(*number) << 3);
+            tag + match v {
+                Rebuilt::Varint(x) => wire::varint_len(*x),
+                Rebuilt::Fixed64(_) => 8,
+                Rebuilt::Fixed32(_) => 4,
+                Rebuilt::Len(b) => wire::varint_len(b.len() as u64) + b.len(),
+                Rebuilt::Borrowed(b) => wire::varint_len(b.len() as u64) + b.len(),
+                Rebuilt::BareTag | Rebuilt::EntityDataPending => 0,
+            }
+        })
+        .sum()
+}
+
+fn encode(fields: &[(u32, Rebuilt<'_>)]) -> Result<Vec<u8>, JoinError> {
+    let mut out = Vec::with_capacity(encoded_len(fields));
     for (number, v) in fields {
         let value = match v {
             Rebuilt::Varint(x) => Value::Varint(*x),
             Rebuilt::Fixed64(x) => Value::Fixed64(*x),
             Rebuilt::Fixed32(x) => Value::Fixed32(*x),
             Rebuilt::Len(b) => Value::Len(b),
+            Rebuilt::Borrowed(b) => Value::Len(b),
             Rebuilt::BareTag => Value::BareTag,
             Rebuilt::EntityDataPending => {
                 return Err(JoinError::invalid(
@@ -646,7 +670,7 @@ fn entity_fields_of_tree(tree: &[(u32, Node<'_>)]) -> PacketEntities {
     pe
 }
 
-fn entity_fields_of_joined(fields: &[(u32, Rebuilt)]) -> PacketEntities {
+fn entity_fields_of_joined(fields: &[(u32, Rebuilt<'_>)]) -> PacketEntities {
     let mut pe = ENTITY_DEFAULTS;
     for (n, v) in fields {
         if let Rebuilt::Varint(x) = v {
@@ -662,7 +686,7 @@ impl<E: EntityCodec> FrameCodec for MessageCodec<E> {
         command: u32,
         tick: u32,
         body: &[u8],
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         self.frame_tick = tick;
         let kind = command & !COMPRESSED_FLAG;
@@ -753,7 +777,7 @@ impl EntityCodec for RawEntityData {
         _fields: &PacketEntities,
         entity_data: &[u8],
         serialized_entities: Option<&[u8]>,
-        out: &mut Columns,
+        out: &mut dyn ColumnWriter,
     ) -> Result<(), SplitError> {
         out.push_int(ENTITY_LEN, entity_data.len() as u64)?;
         out.push_bytes(ENTITY_BYTES, entity_data)?;

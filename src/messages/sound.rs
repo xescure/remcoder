@@ -53,7 +53,7 @@ const FIRST_WORD_FIELD: u32 = 3;
 const LEFTOVER_BYTES_FIELD: u32 = 100;
 
 pub(super) fn split_packed_params(
-    out: &mut Columns,
+    out: &mut dyn ColumnWriter,
     top: Top,
     at: Path,
     b: &[u8],
@@ -139,6 +139,7 @@ pub(super) fn join_packed_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::Columns;
 
     #[test]
     fn params_rebuild_exactly() {

@@ -98,20 +98,34 @@ impl<'a, S: Sink> Split<'a, S> {
         Self { data, pos: 0, sink }
     }
 
+    fn bits_left(&self) -> usize {
+        self.data.len() * 8 - self.pos
+    }
+
+    fn peek(&self, n: u32) -> u64 {
+        let byte = self.pos / 8;
+        let shift = self.pos % 8;
+        let value = match self.data.get(byte..byte + 8) {
+            Some(&[b0, b1, b2, b3, b4, b5, b6, b7]) if n <= 56 => {
+                u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) >> shift
+            }
+            _ => {
+                let mut padded = [0u8; 16];
+                let rest = self.data.get(byte..).unwrap_or_default();
+                let take = rest.len().min(16);
+                padded[..take].copy_from_slice(&rest[..take]);
+                (u128::from_le_bytes(padded) >> shift) as u64
+            }
+        };
+        value & mask(n)
+    }
+
     fn read(&mut self, n: u32) -> Result<u64, WalkError> {
-        let n = n as usize;
-        if n > 64 || self.pos + n > self.data.len() * 8 {
+        if n > 64 || n as usize > self.bits_left() {
             return Err(WalkError::Truncated);
         }
-        let value = (0..n).step_by(8).fold(0u64, |acc, done| {
-            let take = (n - done).min(8);
-            let p = self.pos + done;
-            let byte = u16::from(self.data[p / 8])
-                | u16::from(self.data.get(p / 8 + 1).copied().unwrap_or(0)) << 8;
-            let chunk = u64::from(byte >> (p % 8)) & mask(take as u32);
-            acc | chunk << done
-        });
-        self.pos += n;
+        let value = self.peek(n);
+        self.pos += n as usize;
         Ok(value)
     }
 }
@@ -168,7 +182,11 @@ impl<S: Sink> BitIo for Split<'_, S> {
     }
 
     fn field_op(&mut self, site: Site) -> Result<usize, WalkError> {
-        let op = super::path::read_op(|| Ok(self.read(1)? == 1))?;
+        let available = self
+            .bits_left()
+            .min(super::path::LONGEST_OP_CODE_BITS as usize) as u32;
+        let (op, len) = super::path::decode_op(self.peek(available), available)?;
+        self.pos += len as usize;
         self.sink.put(site.sized(CATEGORY_WIDTH), op as u64)?;
         Ok(op)
     }
@@ -197,34 +215,39 @@ pub fn varint_len(value: u64) -> u32 {
 #[derive(Default)]
 pub struct BitWriter {
     bytes: Vec<u8>,
-    len: usize,
+    pending: u64,
+    pending_bits: u32,
 }
 
 impl BitWriter {
     pub fn push(&mut self, value: u64, n: u32) {
-        (0..n as usize).step_by(8).for_each(|done| {
-            let take = (n as usize - done).min(8);
-            let chunk = (value >> done) & mask(take as u32);
-            let offset = self.len % 8;
-            if offset == 0 {
-                self.bytes.push(0);
-            }
-            let last = self.bytes.len() - 1;
-            self.bytes[last] |= (chunk << offset) as u8;
-            if offset + take > 8 {
-                self.bytes.push((chunk >> (8 - offset)) as u8);
-            }
-            self.len += take;
-        });
+        if n == 0 {
+            return;
+        }
+        let value = value & mask(n);
+        let free = 64 - self.pending_bits;
+        self.pending |= value << self.pending_bits;
+        if n < free {
+            self.pending_bits += n;
+            return;
+        }
+        self.bytes.extend_from_slice(&self.pending.to_le_bytes());
+        self.pending = value.checked_shr(free).unwrap_or(0);
+        self.pending_bits = n - free;
     }
 
     pub fn bit_len(&self) -> usize {
-        self.len
+        self.bytes.len() * 8 + self.pending_bits as usize
     }
 
-    pub fn into_bytes(self) -> Result<Vec<u8>, WalkError> {
-        match self.len % 8 {
-            0 => Ok(self.bytes),
+    pub fn into_bytes(mut self) -> Result<Vec<u8>, WalkError> {
+        match self.pending_bits % 8 {
+            0 => {
+                let whole = (self.pending_bits / 8) as usize;
+                self.bytes
+                    .extend_from_slice(&self.pending.to_le_bytes()[..whole]);
+                Ok(self.bytes)
+            }
             _ => Err(WalkError::PartialByte),
         }
     }

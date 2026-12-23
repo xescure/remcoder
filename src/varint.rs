@@ -15,8 +15,15 @@ pub fn len(v: u64) -> usize {
     (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
 }
 
+#[inline]
 pub fn read(b: &[u8], p: &mut usize) -> Option<u64> {
     let start = *p;
+    if let Some(&byte) = b.get(start)
+        && byte < 0x80
+    {
+        *p = start + 1;
+        return Some(u64::from(byte));
+    }
     let mut q = start;
     let v = pb::varint(b, &mut q)?;
     if !is_shortest_form(v, &b[start..q]) {

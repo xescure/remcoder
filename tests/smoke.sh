@@ -151,6 +151,7 @@ for profile in light balanced max; do
   "$@" pack --profile "$profile" -o "$profile.remc" replay.dem </dev/null >/dev/null
   "$@" unpack -o "$profile.dem" "$profile.remc" </dev/null >/dev/null
   cmp replay.dem "$profile.dem"
+  "$@" verify "$profile.remc" </dev/null >/dev/null
   echo "smoke: $profile restores exactly" >&2
 done
 
@@ -181,11 +182,12 @@ cmp light.remc piped.remc
 cmp replay.dem piped.dem
 echo "smoke: standard input and output carry archives and replays exactly" >&2
 
+"$@" pack --profile light --verify -o light-verified.remc replay.dem </dev/null >/dev/null
 mkdir removal
 cp replay.dem removal/replay.dem
 "$@" pack --profile light --remove-original removal </dev/null >/dev/null 2>>reports
 [ ! -e removal/replay.dem ]
-cmp light.remc removal/replay.dem.remc
+cmp light-verified.remc removal/replay.dem.remc
 "$@" unpack --remove-archive removal </dev/null >/dev/null
 [ ! -e removal/replay.dem.remc ]
 cmp replay.dem removal/replay.dem
