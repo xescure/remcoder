@@ -191,7 +191,7 @@ pub fn column_name(key: ColumnKey) -> String {
         .find(|(known, _)| *known == key)
         .map(|(_, name)| (*name).to_string())
         .or_else(|| crate::messages::column_name(key))
-        .unwrap_or_else(|| format!("{} column {}", key.layer.name(), key.id))
+        .unwrap_or_else(|| key.to_string())
 }
 
 const SNAPPY_SIDE_INFO_COLUMNS: [ColumnKey; 4] = [
