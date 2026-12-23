@@ -317,9 +317,12 @@ fn ints_to_bytes(ints: impl Iterator<Item = u64>, coding: Coding) -> Vec<u8> {
             varint::write(&mut bytes, value);
             bytes
         }),
-        Some(width) => ints
-            .flat_map(|value| value.to_le_bytes().into_iter().take(width as usize))
-            .collect(),
+        Some(width) => {
+            let width = width as usize;
+            let mut bytes = Vec::with_capacity(ints.size_hint().0 * width);
+            ints.for_each(|value| bytes.extend_from_slice(&value.to_le_bytes()[..width]));
+            bytes
+        }
     }
 }
 

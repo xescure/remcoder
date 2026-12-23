@@ -52,13 +52,26 @@ impl Reader<'_> {
         let start = self.pos / 8;
         let out = match off {
             0 => self.b[start..start + n].to_vec(),
-            _ => (0..n)
-                .map(|i| (self.b[start + i] >> off) | (self.b[start + i + 1] << (8 - off)))
-                .collect(),
+            _ => shifted_down(&self.b[start..=start + n], off),
         };
         self.pos += n * 8;
         Some(out)
     }
+}
+
+fn shifted_down(src: &[u8], off: usize) -> Vec<u8> {
+    let n = src.len() - 1;
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i + 8 <= n {
+        let mut le = [0u8; 8];
+        le.copy_from_slice(&src[i..i + 8]);
+        let w = u64::from_le_bytes(le) >> off | u64::from(src[i + 8]) << (64 - off);
+        out.extend_from_slice(&w.to_le_bytes());
+        i += 8;
+    }
+    out.extend((i..n).map(|i| (src[i] >> off) | (src[i + 1] << (8 - off))));
+    out
 }
 
 pub(super) const UBITVAR_EXTRA: [usize; 4] = [0, 4, 8, 28];
@@ -191,7 +204,16 @@ impl Writer {
             off => {
                 let mut carry = self.out.pop().unwrap_or(0);
                 self.out.reserve(b.len() + 1);
-                for &x in b {
+                let (words, rest) = b.as_chunks::<8>();
+                let mut wide_carry = u64::from(carry);
+                for &word in words {
+                    let w = u64::from_le_bytes(word);
+                    self.out
+                        .extend_from_slice(&(w << off | wide_carry).to_le_bytes());
+                    wide_carry = w >> (64 - off);
+                }
+                carry = wide_carry as u8;
+                for &x in rest {
                     self.out.push(carry | x << off);
                     carry = x >> (8 - off);
                 }
@@ -269,6 +291,25 @@ mod tests {
             one_by_one.put(1, 3);
             assert_eq!(whole.out, one_by_one.out, "lead {lead}");
             assert_eq!(whole.bits, one_by_one.bits);
+        }
+    }
+
+    #[test]
+    fn bytes_read_at_any_bit_offset_are_those_written_there() {
+        let bytes: Vec<u8> = (0..41u8).map(|i| i.wrapping_mul(91) ^ 0x3c).collect();
+        for lead in 0..8 {
+            for n in [0, 1, 7, 8, 9, 16, 17, 41] {
+                let mut w = Writer::new();
+                w.put(0b110_1001, lead);
+                w.put_bytes(&bytes[..n]);
+                w.put(0b101, 3);
+                let mut r = Reader {
+                    b: &w.out,
+                    pos: lead,
+                };
+                assert_eq!(r.bytes(n), Some(bytes[..n].to_vec()), "lead {lead} n {n}");
+                assert_eq!(r.bits(3), Some(0b101));
+            }
         }
     }
 
