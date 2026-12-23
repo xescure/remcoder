@@ -188,7 +188,16 @@ impl Writer {
                 self.out.extend_from_slice(b);
                 self.bits += b.len() * 8;
             }
-            _ => b.iter().for_each(|&x| self.put(u64::from(x), 8)),
+            off => {
+                let mut carry = self.out.pop().unwrap_or(0);
+                self.out.reserve(b.len() + 1);
+                for &x in b {
+                    self.out.push(carry | x << off);
+                    carry = x >> (8 - off);
+                }
+                self.out.push(carry);
+                self.bits += b.len() * 8;
+            }
         }
     }
 }
@@ -244,6 +253,23 @@ mod tests {
             ),
             data
         );
+    }
+
+    #[test]
+    fn bytes_put_at_any_bit_offset_land_as_if_put_one_by_one() {
+        let bytes: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+        for lead in 0..8 {
+            let mut whole = Writer::new();
+            let mut one_by_one = Writer::new();
+            whole.put(0b101_1011, lead);
+            one_by_one.put(0b101_1011, lead);
+            whole.put_bytes(&bytes);
+            bytes.iter().for_each(|&b| one_by_one.put(u64::from(b), 8));
+            whole.put(1, 3);
+            one_by_one.put(1, 3);
+            assert_eq!(whole.out, one_by_one.out, "lead {lead}");
+            assert_eq!(whole.bits, one_by_one.bits);
+        }
     }
 
     #[test]
