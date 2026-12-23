@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::error::ErrorKind;
 use clap::{Args, ColorChoice, CommandFactory, Parser, Subcommand, ValueEnum};
-use jobs::Jobs;
+use jobs::{Jobs, Work, peak_of, threads_of_each_file};
 use look::{
     HEADING, LITERAL, QUIET, STRONG, Symbols, error_label, paint, symbols_for_this_terminal,
     warning_label,
@@ -334,6 +334,14 @@ enum Command {
             help = "Worker threads for restoring [default: one per CPU]"
         )]
         threads: Option<usize>,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Archives to check at once, never more than worker threads [default: one per \
+                    worker thread, as long as the memory each archive is expected to need fits \
+                    in 80% of the memory available at the start]"
+        )]
+        jobs: Option<NonZeroUsize>,
     },
     #[command(
         about = "Show what archives hold without restoring them; --details adds every column"
@@ -517,6 +525,14 @@ struct UnpackArgs {
                 same at any number"
     )]
     threads: Option<usize>,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Archives to restore at once, never more than worker threads [default: one per \
+                worker thread, as long as the memory each archive is expected to need fits in \
+                80% of the memory available at the start]"
+    )]
+    jobs: Option<NonZeroUsize>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -686,7 +702,14 @@ struct Batch {
     report_to: Stream,
     removing: bool,
     threads: Option<usize>,
+    threads_go_to: ThreadsGoTo,
     jobs: Jobs,
+}
+
+#[derive(Clone, Copy)]
+enum ThreadsGoTo {
+    AnyFile,
+    TheirOwnFile,
 }
 
 struct SoFar {
@@ -869,12 +892,19 @@ fn run(cli: Cli) -> Result<Outcome> {
             game_folder,
             json,
             threads,
+            jobs,
         } => {
             refuse_standard_input_misused(&archives);
             let items = items(with_the_replays_folder(archives, game_folder)?, EXTENSION)?;
-            Batch::to_standard_output(output, VERIFYING, json, threads).each(
+            let batch = Batch {
+                threads_go_to: ThreadsGoTo::TheirOwnFile,
+                jobs: jobs.map_or(Jobs::Automatic, Jobs::AtMost),
+                ..Batch::to_standard_output(output, VERIFYING, json, threads)
+            };
+            batch.each(
                 &items,
                 |_| None,
+                |item| peak_of(Work::Verify, item.input.size_once_restored()),
                 |item, flight| verify_one(&item.input, flight),
             )
         }
@@ -888,6 +918,7 @@ fn run(cli: Cli) -> Result<Outcome> {
             Batch::to_standard_output(output, DESCRIBING, json, None).each(
                 &items,
                 |_| None,
+                |_| 0,
                 |item, flight| info_one(&item.input, flight),
             )
         }
@@ -973,12 +1004,14 @@ fn pack(arguments: PackArgs, output_look: Output) -> Result<Outcome> {
         report_to,
         removing: remove_original,
         threads,
-        jobs: jobs.map_or(Jobs::Automatic(options.profile), Jobs::AtMost),
+        threads_go_to: ThreadsGoTo::AnyFile,
+        jobs: jobs.map_or(Jobs::Automatic, Jobs::AtMost),
     };
     let target_of =
         |item: &Item| target(item, output.as_deref(), out_dir.as_deref(), with_extension);
     let file_of = |item: &Item| file_in(target_of(item));
-    batch.each(&items, file_of, |item, flight| {
+    let peak = |item: &Item| peak_of(Work::Pack(options.profile), item.input.size());
+    batch.each(&items, file_of, peak, |item, flight| {
         let target = target_of(item)?;
         pack_one(&item.input, &target, &options, remove_original, flight)
     })
@@ -993,6 +1026,7 @@ fn unpack(arguments: UnpackArgs, output_look: Output) -> Result<Outcome> {
         remove_archive,
         json,
         threads,
+        jobs,
     } = arguments;
     refuse_output_with_several_files_or_a_folder(&archives, game_folder, output.as_deref(), "file");
     let reads_standard_input = refuse_standard_input_misused(&archives);
@@ -1017,7 +1051,8 @@ fn unpack(arguments: UnpackArgs, output_look: Output) -> Result<Outcome> {
         report_to,
         removing: remove_archive,
         threads,
-        jobs: Jobs::AtMost(NonZeroUsize::MIN),
+        threads_go_to: ThreadsGoTo::TheirOwnFile,
+        jobs: jobs.map_or(Jobs::Automatic, Jobs::AtMost),
     };
     let target_of = |item: &Item| {
         target(
@@ -1028,7 +1063,8 @@ fn unpack(arguments: UnpackArgs, output_look: Output) -> Result<Outcome> {
         )
     };
     let file_of = |item: &Item| file_in(target_of(item));
-    batch.each(&items, file_of, |item, flight| {
+    let peak = |item: &Item| peak_of(Work::Unpack, item.input.size_once_restored());
+    batch.each(&items, file_of, peak, |item, flight| {
         let target = target_of(item)?;
         unpack_one(&item.input, &target, remove_archive, flight)
     })
@@ -1324,14 +1360,16 @@ fn refuse_a_command_read_as_a_file(files: &[PathBuf]) {
 fn bare_items(items: &[Item], output: Output) -> Result<Outcome> {
     let options = PackOptions::default();
     let batch = Batch {
-        jobs: Jobs::Automatic(options.profile),
+        jobs: Jobs::Automatic,
         ..Batch::to_standard_output(output, BARE_FILES, false, None)
     };
+    let restores =
+        |item: &Item, file: &Path| -> Result<bool> { Ok(!item.in_folder && is_archive(file)?) };
     let file_of = |item: &Item| {
         let Input::File(file) = &item.input else {
             return None;
         };
-        let restores = !item.in_folder && is_archive(file).ok()?;
+        let restores = restores(item, file).ok()?;
         let rename = if restores {
             without_extension
         } else {
@@ -1339,11 +1377,17 @@ fn bare_items(items: &[Item], output: Output) -> Result<Outcome> {
         };
         beside_or_in(file, None, rename).ok()
     };
-    batch.each(items, file_of, |item, flight| {
+    let peak = |item: &Item| match &item.input {
+        Input::File(file) if restores(item, file).unwrap_or(false) => {
+            peak_of(Work::Unpack, item.input.size_once_restored())
+        }
+        _ => peak_of(Work::Pack(options.profile), item.input.size()),
+    };
+    batch.each(items, file_of, peak, |item, flight| {
         let Input::File(file) = &item.input else {
             bail!(STANDARD_STREAMS_NEED_A_COMMAND);
         };
-        if !item.in_folder && is_archive(file)? {
+        if restores(item, file)? {
             let target = Target::File(beside_or_in(file, None, without_extension)?);
             unpack_one(&item.input, &target, false, flight)
         } else {
@@ -1374,11 +1418,15 @@ fn settled_without_work(item: &Item, output: Option<PathBuf>) -> Option<anyhow::
 }
 
 fn is_archive(path: &Path) -> Result<bool> {
-    let mut head = Vec::with_capacity(MAGIC.len());
+    Ok(start_of(path, MAGIC.len())? == MAGIC)
+}
+
+fn start_of(path: &Path, bytes: usize) -> Result<Vec<u8>> {
+    let mut start = Vec::with_capacity(bytes);
     File::open(path)
-        .and_then(|file| file.take(MAGIC.len() as u64).read_to_end(&mut head))
+        .and_then(|file| file.take(bytes as u64).read_to_end(&mut start))
         .with_context(|| format!("reading {}", path.display()))?;
-    Ok(head == MAGIC)
+    Ok(start)
 }
 
 #[cfg(windows)]
@@ -1465,6 +1513,16 @@ impl Input {
     fn size(&self) -> u64 {
         match self {
             Input::File(path) => fs::metadata(path).map_or(0, |metadata| metadata.len()),
+            Input::StandardInput => 0,
+        }
+    }
+
+    fn size_once_restored(&self) -> u64 {
+        match self {
+            Input::File(path) => start_of(path, archive::ORIGINAL_SIZE_IS_WITHIN)
+                .ok()
+                .and_then(|start| archive::original_size(&start))
+                .unwrap_or_else(|| self.size()),
             Input::StandardInput => 0,
         }
     }
@@ -1560,7 +1618,21 @@ impl Batch {
             report_to: Stream::Out,
             removing: false,
             threads,
+            threads_go_to: ThreadsGoTo::AnyFile,
             jobs: Jobs::AtMost(NonZeroUsize::MIN),
+        }
+    }
+
+    fn pools(&self, files: usize) -> Result<Vec<rayon::ThreadPool>> {
+        let shared = thread_pool(self.threads)?;
+        let threads = shared.current_num_threads();
+        let files_at_once = self.jobs.at_once(threads).get().min(files);
+        match self.threads_go_to {
+            ThreadsGoTo::AnyFile => Ok(vec![shared]),
+            ThreadsGoTo::TheirOwnFile => threads_of_each_file(threads, files_at_once)
+                .into_iter()
+                .map(|threads| thread_pool(Some(threads)))
+                .collect(),
         }
     }
 
@@ -1568,10 +1640,10 @@ impl Batch {
         &self,
         items: &[Item],
         output_of: impl Fn(&Item) -> Option<PathBuf>,
+        peak_memory_of: impl Fn(&Item) -> u64 + Sync,
         work_on_one_file_failing_alone: impl Fn(&Item, &InFlight) -> Result<Done> + Sync,
     ) -> Result<Outcome> {
         let started = Instant::now();
-        let pool = thread_pool(self.threads)?;
         let longest_name = items
             .iter()
             .map(|item| item.input.short_name().chars().count())
@@ -1638,12 +1710,23 @@ impl Batch {
                 None => to_work_on.push(item),
             }
         }
-        let admission = self.jobs.admission(pool.current_num_threads());
+        let pools = self.pools(to_work_on.len())?;
+        let threads = pools
+            .iter()
+            .map(rayon::ThreadPool::current_num_threads)
+            .sum();
+        let at_once = match self.threads_go_to {
+            ThreadsGoTo::AnyFile => self.jobs.at_once(threads),
+            ThreadsGoTo::TheirOwnFile => {
+                NonZeroUsize::new(pools.len()).unwrap_or(NonZeroUsize::MIN)
+            }
+        };
+        let admission = self.jobs.admission(threads);
         let printed = archive::several_at_once(
             &to_work_on,
-            self.jobs.at_once(pool.current_num_threads()),
-            &pool,
-            |at, item| admission.admit(at, item.input.size()),
+            at_once,
+            &pools,
+            |at, item| admission.admit(at, peak_memory_of(item)),
             |item| {
                 if lock().reader_gone {
                     return Ok(());

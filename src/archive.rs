@@ -21,6 +21,7 @@ pub const MAGIC: &[u8; 8] = b"REMCODER";
 pub const WRITTEN_BY: &str = env!("CARGO_PKG_VERSION");
 
 const FRAMES_PER_PARALLEL_BATCH: usize = 4096;
+pub const ORIGINAL_SIZE_IS_WITHIN: usize = 256;
 
 const VERIFIED: u8 = 1;
 const NOT_VERIFIED: u8 = 2;
@@ -673,6 +674,17 @@ fn parse(archive: &[u8]) -> Result<Parsed<'_>, UnpackError> {
     })
 }
 
+pub fn original_size(start_of_archive: &[u8]) -> Option<u64> {
+    let (&container_version, mut rest) = start_of_archive.strip_prefix(MAGIC)?.split_first()?;
+    if container_version != CONTAINER_VERSION {
+        return None;
+    }
+    std::iter::from_fn(|| format::next_section(&mut rest))
+        .find(|section| section.tag == Tag::Original.code())
+        .and_then(|section| original(section.payload).ok())
+        .map(|(size, _)| size)
+}
+
 pub fn inspect(archive: &[u8]) -> Result<Info, UnpackError> {
     let parsed = parse(archive)?;
     Ok(Info {
@@ -806,12 +818,12 @@ pub fn pack(file: &[u8], options: &PackOptions<'_>) -> Result<Packed, PackError>
 pub fn several_at_once<F: Sync, A, R: Send>(
     files: &[F],
     at_once: NonZeroUsize,
-    pool: &ThreadPool,
+    pools_shared_by_the_files: &[ThreadPool],
     admit: impl Fn(usize, &F) -> A + Sync,
     each: impl Fn(&F) -> R + Sync,
 ) -> Vec<R> {
     let next = AtomicUsize::new(0);
-    let lane = || {
+    let lane = |pool: &ThreadPool| {
         std::iter::from_fn(|| {
             let at = next.fetch_add(1, Ordering::Relaxed);
             files.get(at).map(|file| {
@@ -822,8 +834,11 @@ pub fn several_at_once<F: Sync, A, R: Send>(
         .collect::<Vec<_>>()
     };
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let lanes: Vec<_> = (0..at_once.get().min(files.len()))
-            .map(|_| scope.spawn(lane))
+        let lanes: Vec<_> = pools_shared_by_the_files
+            .iter()
+            .cycle()
+            .take(at_once.get().min(files.len()))
+            .map(|pool| scope.spawn(move || lane(pool)))
             .collect();
         lanes
             .into_iter()
@@ -1111,6 +1126,19 @@ mod tests {
             out.extend_from_slice(&payload);
         }
         out
+    }
+
+    #[test]
+    fn the_original_size_is_read_from_the_start_of_an_archive_alone() {
+        let file = frames_of_every_kind();
+        let archive = pack(&file, &raw_level()).unwrap().archive;
+        let end = payload_of(&archive, Tag::Original).end;
+        assert!(end <= ORIGINAL_SIZE_IS_WITHIN);
+        assert_eq!(original_size(&archive[..end]), Some(file.len() as u64));
+        assert_eq!(original_size(&archive), Some(file.len() as u64));
+        assert_eq!(original_size(&archive[..end - 1]), None);
+        assert_eq!(original_size(&file), None);
+        assert_eq!(original_size(b""), None);
     }
 
     #[test]
