@@ -11,7 +11,7 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: xescure/ci/.github/actions/release-packages@f310f836639cb082238e2367ab49c45a96fe876c
+      - uses: xescure/ci/.github/actions/release-packages@77c027ccda3a525b18d4b9491f9fc5dc98870595
         with:
           packages: release-x86_64-linux release-aarch64-linux release-x86_64-windows
           test: >-
