@@ -16,7 +16,7 @@ jobs:
     permissions:
       contents: read
       actions: write
-    uses: xescure/ci/.github/workflows/nix-packages.yml@77c027ccda3a525b18d4b9491f9fc5dc98870595
+    uses: xescure/ci/.github/workflows/nix-packages.yml@00a9a310e252d07723dbd76accffd6e16c6a9619
     with:
       checks: package test clippy fmt smoke
       lockfiles: Cargo.lock
